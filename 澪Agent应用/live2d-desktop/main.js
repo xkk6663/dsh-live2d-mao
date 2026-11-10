@@ -372,26 +372,127 @@ function reportWindowAction(windowId, window, action) {
 }
 
 let petAdminWindow = null
+let petAdminStorageCleaned = false   // 清缓存/存储只在本次进程第一次打开时做一次
+let petAdminLoadFailed = false
+let petAdminRetryTimer = null
+
+function petAdminTargetUrl() {
+  return `${API_BASE}/agent-app/?workspace=main&v=20261015a`
+}
+
+// ★ 统一"让 Mio 窗口真的出现在眼前"（2026-11-10 修「打开 Mio 要按两次」）
+//
+// 症状：初始化桌宠后，右键 → 圆心「打开 Mio」按一次没反应，按第二次才正常出来。
+//
+// 根因（旧 openPetAdmin 的创建分支只 `new BrowserWindow()` 就 return，**从不 show/focus**）：
+//   1) 桌宠主窗是 `setAlwaysOnTop(true, 'screen-saver')` 且 topmostWatchdog 每 1.5s
+//      调一次 `mainWindow.moveTop()`（见 applyWindowLayering）。在 Windows 上，从这样一个
+//      顶层窗口里新建的普通层级窗口经常拿不到前台激活（foreground lock），于是它被用户
+//      其它窗口盖住 / 只在任务栏闪一下 —— 表现就是"点了没反应"。
+//   2) 创建分支还把 `loadURL` 串在 `clearCache() → clearStorageData()` 之后且**没有 catch**：
+//      清理慢就白板若干秒，清理 reject 就**永远不加载**（窗口永久空白，再点也没救）。
+//   3) 复用分支只 `show()+focus()`，不检查页面是否真的加载成功 ⇒ 上面 2) 的空白窗
+//      再也修不回来。
+//   修法：窗口一创建就 show()+focus()+moveTop()（一次点击必须看得见），加载与清理解耦、
+//   清理限时 2s 且失败只记日志，加载失败 1.5s 后自动重试一次，复用分支自愈补载。
+function revealPetAdminWindow() {
+  if (!petAdminWindow || petAdminWindow.isDestroyed()) return false
+  try {
+    if (petAdminWindow.isMinimized()) petAdminWindow.restore()
+    if (!petAdminWindow.isVisible()) petAdminWindow.show()
+    petAdminWindow.focus()
+    // 主窗是 screen-saver 级 topmost，普通窗口 focus 后仍可能被压在下面
+    petAdminWindow.moveTop()
+  } catch (err) {
+    log('admin.reveal_failed', String(err && err.message ? err.message : err))
+    return false
+  }
+  return true
+}
+
+// 清理（只做一次）+ 加载。清理**限时 2s**：宁可带着旧缓存打开，也不能让用户点了没窗口。
+function loadPetAdminWindow(force = false) {
+  const win = petAdminWindow
+  if (!win || win.isDestroyed()) return
+  const url = petAdminTargetUrl()
+  if (!force && String(win.webContents.getURL() || '') === url) return
+  const sess = win.webContents.session
+  const cleanup = petAdminStorageCleaned
+    ? Promise.resolve()
+    : Promise.allSettled([
+      // 只清 HTTP 缓存 + SW/CacheStorage（旧页面/旧分片残留的真正来源）。
+      // ⚠ 不能再用无参 clearStorageData()：它清的是 defaultSession 的 localStorage，
+      //   而这个 session 与桌宠渲染层**共用** ⇒ 每次打开 Mio 都会顺手清掉桌宠页面的
+      //   本机偏好（pet_focus_scale / 徽标开关 / 横条 dismissed 等）。
+      sess.clearCache(),
+      sess.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] }),
+    ]).then(() => { petAdminStorageCleaned = true })
+  Promise.race([cleanup, new Promise((resolve) => setTimeout(resolve, 2000))])
+    .then(() => {
+      if (!petAdminWindow || petAdminWindow.isDestroyed()) return null
+      log('admin.load', url)
+      return petAdminWindow.loadURL(url)
+    })
+    .catch((err) => {
+      log('admin.load_failed', String(err && err.message ? err.message : err))
+    })
+}
+
 function openPetAdmin() {
   if (petAdminWindow && !petAdminWindow.isDestroyed()) {
-    petAdminWindow.show()
-    petAdminWindow.focus()
+    // 复用分支自愈：页面若是空白（首次清理失败/后端当时没起来），这里补一次加载，
+    // 否则"关了再开"以外永远救不回来。
+    const current = String(petAdminWindow.webContents.getURL() || '')
+    if (petAdminLoadFailed || !current || current === 'about:blank') {
+      petAdminLoadFailed = false
+      loadPetAdminWindow(true)
+    }
+    revealPetAdminWindow()
     return
   }
+  petAdminLoadFailed = false
   petAdminWindow = new BrowserWindow({
     width: 1180, height: 780,
     title: 'Mio',
     backgroundColor: '#f5f7f9',
     autoHideMenuBar: true,
+    // 先不显示：等首帧能画（ready-to-show）再露脸，避免"白板先出来"。
+    // 但下面会**立刻** reveal 一次兜底 —— 用户点一次就必须看得见窗口。
+    show: false,
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: false, preload: path.join(__dirname, 'preload.js') },
   })
-  // 强制清缓存 + 清存储：防止旧页面/旧分片残留导致红点（输入区找不到）/按钮不注入
-  const sess = petAdminWindow.webContents.session
-  sess.clearCache().then(() => sess.clearStorageData()).then(() => {
-    // 桌宠管理窗口：对话入口 = 原版 ChatPage 改造版（小智历史+WS+音频+跟随对话按钮+会话抽屉，无缝衔接原版框架）
-    petAdminWindow.loadURL(`${API_BASE}/agent-app/?workspace=main&v=20261015a`)
+  const win = petAdminWindow
+  log('admin.created', `pid=${process.pid}`)
+  win.once('ready-to-show', () => {
+    if (win === petAdminWindow) revealPetAdminWindow()
   })
-  petAdminWindow.on('closed', () => { petAdminWindow = null })
+  win.webContents.on('did-finish-load', () => {
+    petAdminLoadFailed = false
+    log('admin.loaded', String(win.webContents.getURL() || ''))
+  })
+  win.webContents.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
+    if (!isMainFrame) return
+    // -3 = ERR_ABORTED：主动 reload/再次 loadURL 时旧请求被取消，属正常，别当失败排重试
+    if (code === -3) return
+    petAdminLoadFailed = true
+    log('admin.load_failed', `${code} ${description} ${failedUrl || ''}`)
+    // 后端可能刚起来（"初始化桌宠后"第一下）：延时自动重试一次，别让白窗逼用户关窗重开。
+    clearTimeout(petAdminRetryTimer)
+    petAdminRetryTimer = setTimeout(() => {
+      if (win === petAdminWindow && !win.isDestroyed()) {
+        petAdminLoadFailed = false
+        loadPetAdminWindow(true)
+      }
+    }, 1500)
+  })
+  win.on('closed', () => {
+    clearTimeout(petAdminRetryTimer)
+    petAdminRetryTimer = null
+    petAdminWindow = null
+  })
+  // 一次点击就要有反馈：先露脸，加载随后（清理最多挡 2s）
+  revealPetAdminWindow()
+  loadPetAdminWindow(true)
 }
 
 function loadRuntimeState() {
@@ -1225,7 +1326,18 @@ function registerIpc() {
     sendModelsChanged()
     return { ok: true, selectedModelId: available ? id : '' }
   })
-  ipcMain.handle('mio-desktop:open-agent', () => openPetAdmin())
+  // 打开 Mio 管理窗：返回结构化结果，渲染层据此给失败反馈（旧实现返回 undefined，
+  // 失败时前端只能静默 —— 表现就是"点了没反应"）。
+  ipcMain.handle('mio-desktop:open-agent', () => {
+    try {
+      openPetAdmin()
+      return { ok: true }
+    } catch (err) {
+      const detail = String(err && err.message ? err.message : err)
+      log('admin.open_failed', detail)
+      return { ok: false, reason: 'open-failed', detail }
+    }
+  })
   // ───────────────────────────────────────────────────────────────────────────
   // ★ 双击桌宠 → 打开 **DSH 主应用**（2026-10-18 用户需求）
   //

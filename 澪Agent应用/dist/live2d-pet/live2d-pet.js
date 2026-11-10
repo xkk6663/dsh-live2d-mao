@@ -583,6 +583,13 @@
   }
 
   function createApplication() {
+    // ★ 贴地剪影需要读主画布的像素（方案 §3.5 方案 A）。
+    //   Chromium 的规则是：WebGL 画布一旦 composite 过，drawing buffer 就被清空，
+    //   canvas.drawImage() 会**恒返回空白**（实测非透明像素 = 0，看起来像"做了个透明层"）。
+    //   唯一的低风险解法是建 context 时开 preserveDrawingBuffer。
+    //   代价是常驻的（驱动层每帧多保留一份 buffer），所以**只在真的要用剪影时才付**：
+    //   pet_grab_shadow=off 的机器零代价。
+    const needPixelReadback = String(petCfg('pet_grab_shadow') || 'snapshot') !== 'off'
     app = new PIXI.Application({
       view: canvas,
       autoStart: true,
@@ -591,6 +598,7 @@
       backgroundAlpha: 0,
       antialias: true,
       autoDensity: true,
+      preserveDrawingBuffer: needPixelReadback,
       resolution: Math.min(window.devicePixelRatio || 1, 2),  // 渲染采样上限 2x（清晰度优先；内存由空闲降帧/按需创建解锁窗控制）
     })
     app.stage.sortableChildren = true
@@ -807,6 +815,12 @@
       // （Electron 侧 windowStable 会再延迟显示，双保险无冲突）
       await applyWatermarkRemoval(definition)
       fitModel()
+      // ★ 2D 交互层：模型就绪后才挂钩子（app 已存在）；并清掉上一只模型留下的物理基线
+      resetPhysBaseline()
+      limbRigCache = { modelId: null, rig: null }
+      ensureInteractionHooks()
+      // 换模型可能发生在抓取中途：姿态必须归 idle，否则剪影层会一直亮着
+      if (petPose !== 'idle') setPetPose('idle')
       // ★ 不透明度（2026-10-17）：模型加载完成后立即应用持久化的透明度，
       //   否则重启/切模型后 alpha 回到 1.0（applySettings 是在加载前调用的）。
       try {
@@ -1210,6 +1224,908 @@
     applyFrameParameters()
   }
 
+  // ════════════════════════════════════════════════════════════════════════
+  // 2D 交互层（2026-11-10）
+  // 方案：docs/桌宠交互层-2D动作与径向菜单-优化方案.md
+  //
+  // 结构（自上而下 = 调用顺序）：
+  //   ① 配置（localStorage 直读，不碰后端白名单，见方案 §4）
+  //   ② 手臂 rig 表 + 参数量程查询（两个模型参数名不同；未登记/参数不存在就整体跳过）
+  //   ③ 物理：位置采样 → 低通 → 单摆积分（加速度驱手臂 / 速度驱身体倾角）
+  //   ④ 抓取状态机（idle/grabbed/drag/released）+ 抓取锁 + 落地冲击
+  //   ⑤ 贴地剪影（主 canvas 1/4 快照，只在抓取态采样）
+  //   ⑥ 滚轮缩放（锚点锁死：pos' = k*pos - (k-1)*P）
+  //   ⑦ 径向菜单（独立段落，在 pointer 事件之前）
+  //
+  // ⚠ 参数写入时机：**必须**在 applyFrameParameters()（beforeModelUpdate 钩子）里。
+  //   不能挂 ticker —— 库的每帧顺序是 motion → saveParameters → 表情/视线/呼吸/物理
+  //   → coreModel.update → loadParameters，ticker 里写的参数会被 motion 覆盖、或被
+  //   saveParameters 吞进下一帧基线（见 updateModelPerformance 的注释）。
+  //   方案 §2 写的"挂 ticker(-40)"是按老代码描述的，实际已于 2026-10-24 迁到钩子，
+  //   这里跟随新路径，实质仍是"在 model.update 之后写、不被动作覆盖"。
+  // ════════════════════════════════════════════════════════════════════════
+
+  const petShadowLayer = document.getElementById('pet-shadow')
+  const petShadowCanvas = document.getElementById('pet-shadow-canvas')
+  const pieMenu = document.getElementById('pie-menu')
+  const pieSvg = document.getElementById('pie-svg')
+  const pieCenter = document.getElementById('pie-center')
+  const pieCenterLabel = document.getElementById('pie-center-label')
+  const pieSub = document.getElementById('pie-sub')
+  const pieExit = document.getElementById('pie-exit')
+
+  // ---- ① 配置 ----
+  // 全部键走 localStorage 直读（方案 §4 的裁决：不为 5 个旋钮改后端白名单）。
+  // 需要调参时在开发者工具里 `localStorage.setItem('pet_arm_gain','2.2')` 后重载即可。
+  const PET_INTERACT_DEFAULTS = {
+    pet_pose_layer_enabled: true,
+    pet_grab_lock_ms: 300,
+    pet_grab_shadow: 'snapshot',
+    pet_grab_shadow_fps: 6,
+    pet_grab_wheel_zoom: true,
+    pet_grab_wheel_step: 5,
+    pet_drag_physics: true,
+    pet_drag_lean_gain: 0.25,
+    pet_arm_physics: true,
+    pet_arm_length_m: 0.14,
+    pet_arm_damping: 0.30,
+    pet_arm_gain: 1.9,
+    pet_arm_max_ratio: 0.6,
+    pet_accel_clamp: 60000,
+    pet_accel_deadzone: 800,
+    // ★ 2026-11-10 四次返工（用户第二次反馈"摆头还是太灵敏，恢复原来的鼠标跟随灵敏度"）：
+    //   **默认关掉三层视线**，走回库原生 `model.focus()` —— 就是 M2 之前的老路径。
+    //
+    //   为什么"调小参数"治不好？因为两层实现的形状不同，不是幅度不同：
+    //     ① 归一化：库用**圆周**（atan2 后投到单位圆，斜 45° 时横向分量只有 0.707）；
+    //        我们用**矩形各自归一化**，斜向时光标一歪 x 和 y 同时打满 → 合成运动更大。
+    //     ② 平滑：库是 `FocusController` 加速度限速积分器（等效 τ≈300ms，有阻尼、会提前减速）；
+    //        我们是 85ms 指数平滑（贴得更死）。同样幅度，观感就是"甩"和"稳"的区别。
+    //   所以只是把 gain 从 1 压到 0.75 收效有限 —— 要的是**换回同一套运动学**。
+    //
+    //   三层视线代码保留，想试就 localStorage 设 `pet_track_layers=1` 再刷新；
+    //   那时 `pet_track_gain` / `pet_track_head_ratio` / `pet_track_smooth_ms` 才有意义。
+    pet_track_layers: false,
+    // 库 focus 的输入衰减：1 = 原样（默认），0.2~1 可把光标偏移按比例收缩。
+    // 只有在"走库路径仍嫌甩"时才需要它，属于后备旋钮，不改默认行为。
+    pet_focus_scale: 1,
+    // 三层视线的整体倍率 / 头部额外收敛 / 平滑（2026-11-10 三次调参，见方案 §13）
+    // 眼 = trk × gain（0.75 → 75% 量程）；头 = trk × 30 × gain × headRatio（≈ 45% 量程）
+    // ⚠ 上一版是 gain=1 + headRatio 不存在 = 头满量程 ±30°，真机观感"摆头太灵敏"。
+    pet_track_gain: 0.75,
+    pet_track_head_ratio: 0.6,
+    pet_track_smooth_ms: 85,
+    pet_menu_style: 'radial',
+    pet_menu_radius: 88,
+    pet_menu_center: 'agent',
+    // 0 = 单击即退出。⚠ 上一版是 200（长按），真机"单击没反应"，用户直接报 bug。
+    pet_menu_exit_hold_ms: 0,
+  }
+
+  const petInteractConfig = (() => {
+    const out = { ...PET_INTERACT_DEFAULTS }
+    for (const key of Object.keys(PET_INTERACT_DEFAULTS)) {
+      let raw = null
+      try { raw = localStorage.getItem(key) } catch (_) { raw = null }
+      if (raw === null || raw === '') continue
+      const def = PET_INTERACT_DEFAULTS[key]
+      if (typeof def === 'boolean') out[key] = raw === '1' || raw === 'true'
+      else if (typeof def === 'number') {
+        const num = Number(raw)
+        if (Number.isFinite(num)) out[key] = num
+      } else out[key] = raw
+    }
+    return out
+  })()
+
+  function petCfg(key) { return petInteractConfig[key] }
+
+  function petPersistCfg(key, value) {
+    if (!(key in PET_INTERACT_DEFAULTS)) return
+    petInteractConfig[key] = value
+    try { localStorage.setItem(key, typeof value === 'boolean' ? (value ? '1' : '0') : String(value)) } catch (_) {}
+  }
+
+  function clampNum(value, lo, hi) {
+    const n = Number(value)
+    if (!Number.isFinite(n)) return lo
+    return n < lo ? lo : n > hi ? hi : n
+  }
+
+  // ---- ② 手臂 rig ----
+  // 大肥鱼：Param_arm_L1..L4（肩/肘/腕/手）；Mao：ParamArmLA01-03 + ParamHandLA。
+  // 参数名是"按模型猜的"，所以每次换模型都做一次存在性校验：不存在就跳过该关节，
+  // 绝不盲写（盲写的后果是静默无效，看起来像"手臂坏了"却查不到原因）。
+  const LIMB_RIGS = {
+    'da-feiyu': {
+      L: { shoulder: 'Param_arm_L1', elbow: 'Param_arm_L2', wrist: 'Param_arm_L3' },
+      R: { shoulder: 'Param_arm_R1', elbow: 'Param_arm_R2', wrist: 'Param_arm_R3' },
+    },
+    mao: {
+      L: { shoulder: 'ParamArmLA01', elbow: 'ParamArmLA02', wrist: 'ParamArmLA03' },
+      R: { shoulder: 'ParamArmRA01', elbow: 'ParamArmRA02', wrist: 'ParamArmRA03' },
+    },
+  }
+
+  let limbRigCache = { modelId: null, rig: null }
+
+  function hasParameter(id) {
+    try {
+      const core = model?.internalModel?.coreModel
+      if (!core || typeof id !== 'string' || !id) return false
+      const index = core.getParameterIndex?.(id)
+      return typeof index === 'number' && index >= 0
+    } catch (_) { return false }
+  }
+
+  // 参数量程半径。拿不到就按 Cubism 常见 ±30 兜底。
+  // 注意：两个模型的 cdi3.json 里 Meta 是空的，量程只存在于 moc3，所以必须问运行时。
+  //
+  // 参数量程探针。返回 { min, max, span, half }：
+  //   span = max - min   ← **振幅口径**（见下方 armParamValue 的返工说明）
+  //   half = min(|max|,|min|)  ← 只用于"从基线 0 往两侧还能走多远"的安全钳位
+  // ⚠ Cubism 参数量程经常是**非对称**的（2026-11-10 真机实测 mao：
+  //   ParamArmLA01 = -10~30、ParamArmLA02 = -20~10、ParamArmLA03 = ±30，
+  //   ParamBodyAngleX = ±10），而 addParameterValueById 是**从当前值（基线≈0）累加**。
+  const PARAM_RANGE_FALLBACK = { min: -30, max: 30, span: 60, half: 30 }
+
+  function paramRange(id) {
+    try {
+      const core = model?.internalModel?.coreModel
+      if (core && typeof id === 'string' && id) {
+        const index = core.getParameterIndex?.(id)
+        if (typeof index === 'number' && index >= 0) {
+          const min = Number(core.getParameterMinimumValue?.(index))
+          const max = Number(core.getParameterMaximumValue?.(index))
+          if (Number.isFinite(min) && Number.isFinite(max) && max > min) {
+            return {
+              min,
+              max,
+              span: max - min,
+              half: Math.max(0.001, Math.min(Math.abs(max), Math.abs(min))),
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return { ...PARAM_RANGE_FALLBACK }
+  }
+
+  function currentLimbRig() {
+    if (!model) return null
+    if (limbRigCache.modelId === currentModelId) return limbRigCache.rig
+    const base = LIMB_RIGS[currentModelId]
+    if (!base) {
+      // 未登记的模型 → 四肢层整体跳过（不猜参数名）
+      limbRigCache = { modelId: currentModelId, rig: null }
+      return null
+    }
+    const rig = { L: {}, R: {} }
+    let usable = 0
+    for (const side of ['L', 'R']) {
+      for (const joint of ['shoulder', 'elbow', 'wrist']) {
+        const id = base[side][joint]
+        const ok = hasParameter(id)
+        rig[side][joint] = ok ? id : ''
+        if (ok) usable += 1
+      }
+    }
+    limbRigCache = { modelId: currentModelId, rig: usable >= 2 ? rig : null }
+    if (!limbRigCache.rig) {
+      console.debug('[MioLive2D] 四肢层跳过：模型', currentModelId, '没有可用的手臂参数')
+    }
+    return limbRigCache.rig
+  }
+
+  // ---- ③ 物理状态 ----
+  // 世界量纲：g = 9.8 m/s²，96dpi 下 1m ≈ 3779px → G ≈ 3.70e4 px/s²
+  const ARM_G_PX = 3.70e4
+  const ARM_PX_PER_M = 3779
+  const ARM_THETA_MAX = (22 * Math.PI) / 180   // 极限摆角 22°（方案 §3.2 量级自检的上界）
+
+  const phys = {
+    lastAt: 0,
+    lastX: 0,
+    lastY: 0,
+    hasLast: false,
+    vx: 0,
+    vy: 0,
+    ax: 0,
+    ay: 0,
+    leanX: 0,
+    leanXV: 0,
+    leanY: 0,
+    leanYV: 0,
+    arm: { L: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }], R: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }] },
+    thetaHist: [],
+    posHist: [],
+    breathT: 0,
+    grabBias: 0,
+    trkX: 0,
+    trkY: 0,
+    // 视线归一化的**稳定基准**（2026-11-10 三次修正）：
+    // getBounds() 每帧都随呼吸/动作/物理在变，直接拿它当分母会让归一化目标自己抖，
+    // 表现就是"光标不动头也在晃"——用户感知成"太灵敏"。这里对基准做慢速低通（τ=320ms）。
+    basis: { cx: 0, cy: 0, halfW: 0, halfH: 0, ready: false },
+  }
+
+  // 三层视线的光标目标（stage 坐标，与 model.x/y 同坐标系）
+  let cursorTrackPoint = null
+  // 库 focusController 的一次性归零标记（切回三层视线时清掉残留的累加值）
+  let trackFocusCleared = false
+  function setTrackCursor(x, y) {
+    const nx = Number(x)
+    const ny = Number(y)
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return
+    cursorTrackPoint = { x: nx, y: ny }
+  }
+
+  // 统一入口：把"光标位置"喂给库的视线聚焦（`pet_track_layers` 关闭时的默认路径）
+  //
+  // ① 可选衰减 `pet_focus_scale`（默认 1 = 原样，一行运算都不做，保证"恢复原样"是严格的）
+  // ② **奇异点保护**（2026-11-10 E2E 踩到的库缺陷）：库的 `Live2DModel.focus(x, y)` 是
+  //      s = px/W*2-1, r = py/H*2-1, a = atan2(r, s), focusController.focus(cos a, -sin a)
+  //    光标恰好落在模型正中时 s = r = 0 ⇒ `atan2(0, 0) = 0` ⇒ 指向 (1, 0)
+  //    ⇒ **桌宠会突然把头甩向正右方**（E2E 里表现为"回中心后 x 冲到 1"）。
+  //    偏离中心 < 2px 时直接让 controller 看向正前方。
+  function focusCursor(x, y) {
+    if (!model) return
+    // 中心用 getBounds() 而不是 `model.x + model.width/2`：
+    // Sprite 的 width 与**可见边界**不是一回事（模型绘制区、缩放补偿都会差几十像素），
+    // 用 width 算出来的中心与真实视觉中心错位，奇异点保护会打偏（E2E 实测：阈值 2px 从未命中）。
+    let cx = model.x + model.width / 2
+    let cy = model.y + model.height / 2
+    try {
+      const b = model.getBounds?.()
+      if (b && b.width > 0 && b.height > 0) {
+        cx = b.x + b.width / 2
+        cy = b.y + b.height / 2
+      }
+    } catch (_) {}
+    if (Math.abs(x - cx) < 5 && Math.abs(y - cy) < 5) {
+      const fc = model.internalModel?.focusController
+      if (fc && typeof fc.focus === 'function') {
+        fc.focus(0, 0)
+        return
+      }
+    }
+    const raw = Number(petCfg('pet_focus_scale'))
+    const scale = clampNum(Number.isFinite(raw) ? raw : 1, 0.2, 1)
+    if (scale < 1) {
+      x = cx + (x - cx) * scale
+      y = cy + (y - cy) * scale
+    }
+    model.focus(x, y)
+  }
+
+  function resetPhysBaseline() {
+    phys.hasLast = false
+    phys.vx = 0
+    phys.vy = 0
+    phys.ax = 0
+    phys.ay = 0
+    phys.thetaHist.length = 0
+    phys.posHist.length = 0
+    // 换模型 / 换尺寸后基准必须重建，否则会在旧模型的中心上算归一化（头会偏一边）
+    phys.basis.ready = false
+    phys.trkX = 0
+    phys.trkY = 0
+  }
+
+  // 摆角（弧度）→ 参数值。按"占量程比例"输出，不需要先标定 degPerUnit：
+  // Cubism 参数不是角度，量程可能是 ±30 也可能是 ±1，用量程比例是唯一安全的口径。
+  // 想更猛就调 pet_arm_gain / pet_arm_max_ratio，不用改代码。
+  //
+  // ★ 2026-11-10 晚返工（用户反馈"左键拖拽时手臂摆动未成功生效"，真因就是这里）：
+  //   旧口径用 `min(|max|,|min|)`（=half）当分母：mao 的 ParamArmLA01 是 -10~30，
+  //   half 只有 10，再乘 maxRatio 0.22 × 肩 0.55 = 1.21，输出权重 0.7 后 **实际只写入 0.85**。
+  //   0.85 / 40（满量程）= 2%，而同一时刻身体倾角写的是 ±7.7 —— 手臂比身体弱 9 倍，
+  //   肉眼完全看不出来，于是表现为"手臂物理根本没生效"。
+  //   现在改用 **span = max - min** 当分母，并用 half 做"不越界"的安全钳位：
+  //   肩峰值 ≈ 0.45×0.55×40×0.7 ≈ 6.9（占量程 17%），与身体倾角同量级、一眼可见。
+  function armParamValue(angleRad, range, ratio) {
+    const norm = clampNum(angleRad / ARM_THETA_MAX, -1, 1)
+    if (!range) return 0
+    const span = Number(range.span) > 0 ? Number(range.span) : 60
+    // 侧向安全边界：往正/负各自最多走到"这一侧从 0 出发的可用量"的 90%，
+    // 避免非对称量程（-10~30）被摆到 +30 顶死看起来像"卡住"。
+    const dir = norm >= 0 ? Number(range.max) : -Number(range.min)
+    const sideLimit = Math.max(0.001, Math.abs(dir)) * 0.9
+    const raw = norm * ratio * span
+    return clampNum(raw, -sideLimit, sideLimit)
+  }
+
+  // 落地冲击：松手瞬间把竖直速度差分转成角速度脉冲（限 ±6 rad/s）
+  function applyReleaseImpulse(vyPxPerSec) {
+    if (!petCfg('pet_arm_physics')) return
+    const impulse = clampNum(-Number(vyPxPerSec || 0) * 0.004, -6, 6)
+    if (!impulse) return
+    for (const side of ['L', 'R']) {
+      const joints = phys.arm[side]
+      if (joints[0]) joints[0].v += impulse
+      if (joints[2]) joints[2].v += impulse * 1.5   // 手最后甩
+    }
+  }
+
+  // ---- ④ 抓取状态机 ----
+  // idle ──pointerdown(hit)──> grabbed ──move>6px──> drag
+  //   ↑                          │                   │
+  //   └── release(350ms 回位) ── released <──pointerup─┘
+  let petPose = 'idle'
+  let petPoseSince = 0
+  let petPoseReleaseAt = 0
+
+  function setPetPose(next) {
+    const pose = String(next || 'idle')
+    if (petPose === pose) return
+    petPose = pose
+    petPoseSince = performance.now()
+    root.dataset.petPose = pose
+    if (pose === 'grabbed') startShadowSampling()
+    else if (pose === 'idle') stopShadowSampling()
+    if (typeof markPetActivity === 'function') markPetActivity()
+  }
+
+  // 按下即刻进入 grabbed（不等位移）—— 单击也有"被拎起来"的反应
+  function enterGrabPose() {
+    setPetPose('grabbed')
+  }
+
+  // 松手：进入 released，做一次 350ms 回位（带 10% 过冲，由倾角弹簧的 ζ=0.55 提供）
+  function exitGrabPose(releaseVY) {
+    if (petPose !== 'grabbed' && petPose !== 'drag') return
+    const heldMs = performance.now() - petPoseSince
+    const lockMs = Math.max(0, Number(petCfg('pet_grab_lock_ms')) || 0)
+    // 抓取锁：快速点击也把姿态保持满 lockMs，否则"点一下"完全看不到被拎的反应
+    const holdMs = Math.max(350, lockMs - heldMs + 350)
+    petPoseReleaseAt = performance.now() + holdMs
+    setPetPose('released')
+    applyReleaseImpulse(releaseVY)
+  }
+
+  // ---- ⑤ 贴地剪影 ----
+  // 语义澄清：这是"角色身后的暗色投影"，不是"转身看到背影"（2D 没背面素材，做不到）。
+  // 方案 A：主 canvas 每 160ms 画进 1/4 尺寸离屏 canvas，靠 CSS brightness(0)+blur 变投影。
+  let shadowActive = false
+  let shadowLastAt = 0
+  let shadowCtx = null
+
+  function startShadowSampling() {
+    const mode = String(petCfg('pet_grab_shadow') || 'off')
+    if (mode === 'off' || mode === 'blob' || mode === 'twin') return
+    if (!petShadowLayer || !petShadowCanvas) return
+    shadowActive = true
+    shadowLastAt = 0
+    petShadowLayer.hidden = false
+  }
+
+  function stopShadowSampling() {
+    shadowActive = false
+    if (petShadowLayer) petShadowLayer.hidden = true
+    if (shadowCtx && petShadowCanvas) {
+      try { shadowCtx.clearRect(0, 0, petShadowCanvas.width, petShadowCanvas.height) } catch (_) {}
+    }
+  }
+
+  function maybeSnapshotShadow(now) {
+    if (!shadowActive || !model || !canvas) return
+    const fps = clampNum(Number(petCfg('pet_grab_shadow_fps')) || 6, 2, 15)
+    if (now - shadowLastAt < 1000 / fps) return
+    shadowLastAt = now
+    // 1/4 物理像素分辨率：CSS 再拉伸回 100%，单帧 <3ms
+    const w = Math.max(1, Math.round(canvas.width / 4))
+    const h = Math.max(1, Math.round(canvas.height / 4))
+    if (petShadowCanvas.width !== w || petShadowCanvas.height !== h) {
+      petShadowCanvas.width = w
+      petShadowCanvas.height = h
+      shadowCtx = null
+    }
+    if (!shadowCtx) {
+      try { shadowCtx = petShadowCanvas.getContext('2d') } catch (_) { shadowCtx = null }
+    }
+    if (!shadowCtx) return
+    try {
+      shadowCtx.clearRect(0, 0, w, h)
+      // ⚠ 必须在**同一帧的渲染之后**读 WebGL canvas，否则 drawing buffer 已被清空。
+      //   挂钩点在 app.render() 之后（见 hookShadowSampling），不是 rAF 里随便一个时刻。
+      shadowCtx.drawImage(canvas, 0, 0, w, h)
+    } catch (_) {}
+  }
+
+  // 快照必须发生在**渲染之后、同一帧内**（WebGL 的 drawing buffer 一旦 composite 就清空）。
+  // ⚠ 不能靠覆盖 app.render：Application 在**构造时**就把 this.render 挂成了 ticker 回调
+  //   （PIXI v7 存的是当时取到的方法引用），事后覆盖实例属性对 ticker 完全无效 ——
+  //   实测症状是"剪影层可见但永远是空白"。
+  //   改成注册一个优先级更靠后的 ticker 回调：PIXI 按 priority **降序**执行，
+  //   Application 的 render 用 LOW(-25)，这里用 -60 保证排在它后面。
+  function hookShadowSampling() {
+    if (!app || !app.ticker || app.__mioShadowHooked) return
+    app.__mioShadowHooked = true
+    app.ticker.add(() => {
+      try { maybeSnapshotShadow(performance.now()) } catch (_) {}
+    }, undefined, -60)
+  }
+
+  // ---- ⑥ 滚轮缩放（锚点锁死）----
+  // 后端 desktop_pet_live2d.py 的 resize_window() 以窗口中心为锚；Electron 下窗口是
+  // 覆盖全桌面的透明大画布、大小由 fitModel() 决定，所以补偿直接改 settings.position_*。
+  // 推导（position 是左上角语义，w 也随 k 变）：
+  //   要让光标下的点 P 在缩放前后落在同一表面点 → pos' = k*pos - (k-1)*P
+  //   方案 §3.6 写的是 pos - (k-1)*d（中心锚写法），那是"只挪中心"的近似；
+  //   按左上角语义严格推导会多出一项 (k-1)*w/2，这里用严格式（见测试的数值断言）。
+  let wheelZoomCommitTimer = null
+  // 滚轮缩放的本地宽限期：期间 applySettings 不得覆盖面尺寸（否则 5s 轮询把刚滚的值弹回去）
+  let localSizeLockUntil = 0
+  let localSizePercent = 0
+
+  // ★ 位置锁定（2026-11-10 晚，修"滚轮缩放时位置不断闪移"）：
+  //   applySettings 每次被调用（5s 轮询 / settings_changed 广播）都会在末尾 fitModel()，
+  //   而 fitModel 用 settings.position_* 重算 model.x/y。滚轮或拖动刚刚改了模型位置、
+  //   但 PATCH 还没落地时，轮询带回的是**旧位置** ⇒ 模型被弹回去；下一格滚轮又从旧值
+  //   算锚点 ⇒ 再弹出去。一来一回就是用户看到的"位置不断闪移"。
+  //   和 localSizeLock 同一套思路：本地刚写过的位置，在宽限期内以本地为准。
+  let localPosLockUntil = 0
+  let localPosX = 0
+  let localPosY = 0
+
+  function lockLocalPosition(x, y, ms = 2500) {
+    if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) return
+    localPosX = Math.round(Number(x))
+    localPosY = Math.round(Number(y))
+    localPosLockUntil = Date.now() + ms
+  }
+
+  // 用**活模型**反推左上角（屏幕坐标），不用 settings.position_*：
+  // 抓起后拖动时 settings 还是拖动前的旧值，拿它当锚点会让模型瞬移。
+  function currentModelBox() {
+    const virtual = desktopState.bounds || { x: 0, y: 0 }
+    const target = targetSize()
+    const w = Number(target.width) || 0
+    const h = Number(target.height) || 0
+    const vOffset = Number(settings.live2d_vertical_offset || 0)
+    return {
+      w,
+      h,
+      left: Number(model?.x || 0) - w / 2 + Number(virtual.x || 0),
+      top: Number(model?.y || 0) - h / 2 - h * vOffset + Number(virtual.y || 0),
+    }
+  }
+
+  // ★ 滚轮手势锚点（同一次手势内所有 notch 都从**同一个**锚点换算）：
+  //   旧写法每格都以上一格的结果为基准，fitModel 的取整误差 + 位置钳位会逐格累积，
+  //   表现为"越滚越偏、还在原地跳"。从固定锚点换算后，缩放路径严格单调、可逆。
+  let wheelZoomAnchor = null
+
+  function handleWheelZoom(event) {
+    if (!petCfg('pet_grab_wheel_zoom')) return
+    if (petPose !== 'grabbed' && petPose !== 'drag') return
+    event.preventDefault()
+    const step = clampNum(Number(petCfg('pet_grab_wheel_step')) || 5, 1, 20)
+    const dir = event.deltaY < 0 ? 1 : event.deltaY > 0 ? -1 : 0
+    if (!dir) return
+    const oldPercent = clampNum(Number(settings.pet_size_percent || 150), 80, 240)
+    const nextPercent = clampNum(Math.round(oldPercent + dir * step), 80, 240)
+    if (nextPercent === oldPercent) return
+
+    const virtual = desktopState.bounds || { x: 0, y: 0 }
+    const cursorX = Number(event.clientX || 0) + Number(virtual.x || 0)
+    const cursorY = Number(event.clientY || 0) + Number(virtual.y || 0)
+    if (electronRuntime) {
+      if (!wheelZoomAnchor) {
+        const box = currentModelBox()
+        wheelZoomAnchor = {
+          cursorX, cursorY, percent: oldPercent, left: box.left, top: box.top,
+        }
+      }
+      // pos' = k*pos - (k-1)*P，pos 取**手势起始时**的真实左上角（不是上一格的结果）
+      const k = nextPercent / wheelZoomAnchor.percent
+      settings.position_x = Math.round(k * wheelZoomAnchor.left - (k - 1) * wheelZoomAnchor.cursorX)
+      settings.position_y = Math.round(k * wheelZoomAnchor.top - (k - 1) * wheelZoomAnchor.cursorY)
+    }
+
+    settings.pet_size_percent = nextPercent
+    localSizePercent = nextPercent
+    localSizeLockUntil = Date.now() + 2500
+    if (sizeSlider) sizeSlider.value = String(nextPercent)
+    if (sizeValue) sizeValue.value = `${nextPercent}%`
+    if (electronRuntime) {
+      // 补偿已经写进 settings，必须**先**改位置再调 fitModel：
+      // fitModel 会用 settings.position_* 重算 model.x/y 并覆盖，事后打补丁一定被冲掉。
+      fitModel()
+      lockLocalPosition(settings.position_x, settings.position_y)
+      // 自愈：若位置被 clampPositionToWorkarea / 屏幕边界夹过，实际落点会和期望不同，
+      // 这时把锚点重设到真实落点，避免后续 notch 继续按错误基准累积。
+      if (wheelZoomAnchor) {
+        const box = currentModelBox()
+        if (Math.abs(box.left - settings.position_x) > 1.5 || Math.abs(box.top - settings.position_y) > 1.5) {
+          wheelZoomAnchor = {
+            cursorX, cursorY, percent: nextPercent, left: box.left, top: box.top,
+          }
+          lockLocalPosition(box.left, box.top)
+        }
+      }
+    } else {
+      waitForBridge().then((bridge) => bridge.resize_window(nextPercent)).catch(() => {})
+    }
+    markPetActivity()
+
+    window.clearTimeout(wheelZoomCommitTimer)
+    wheelZoomCommitTimer = window.setTimeout(async () => {
+      // 手势结束：下一格滚轮重新取锚点（从那时模型的真实位置开始）
+      wheelZoomAnchor = null
+      try {
+        const bridge = await waitForBridge()
+        await bridge.set_size(nextPercent)
+      } catch (_) {}
+      if (electronRuntime) {
+        request('/api/companion/position', {
+          method: 'PATCH',
+          body: JSON.stringify({ x: settings.position_x, y: settings.position_y }),
+        }).catch(() => {})
+      }
+    }, 140)
+  }
+
+  window.addEventListener('wheel', handleWheelZoom, { passive: false })
+
+  // 待机动作"名字集合"（按模型缓存）。
+  // 只有集合里的动作才**不算** motionBusy —— 待机是"没有具体表演"，物理叠加属于它的一部分。
+  let idleNameCache = { modelId: Symbol('init'), names: new Set() }
+  function idleMotionNameSet() {
+    if (idleNameCache.modelId === currentModelId) return idleNameCache.names
+    const names = new Set()
+    const declared = String(
+      modelDefinition(currentModelId)?.idleGroup
+      || currentCapabilityPayload().idleGroup
+      || '',
+    )
+    if (declared) names.add(declared)
+    names.add('idle')
+    names.add('Idle')
+    try {
+      const sem = String(semanticMotion('idle') || '')
+      if (sem) names.add(sem)
+    } catch (_) {}
+    idleNameCache = { modelId: currentModelId, names }
+    return names
+  }
+
+  // ---- 每帧主循环（在 applyFrameParameters 里调用）----
+  function updateInteractionLayer() {
+    if (!model?.internalModel?.coreModel) return
+    const now = performance.now()
+    let dt = phys.lastAt ? (now - phys.lastAt) / 1000 : 1 / 60
+    phys.lastAt = now
+    // 方案 §6：空闲降帧到 12fps 时 dt≈83ms，若按 33ms 钳制积分会"变慢"（显性变钝）。
+    // 这里放宽到 50ms 并按真实 dt 积分。
+    dt = clampNum(dt, 0.002, 0.05)
+
+    // ---- ③-a 位置采样 ----
+    // 用**合成位置**而不是 window.screenX：Electron 下窗口是覆盖全桌面的透明画布，
+    // 拖动改的是 model.x/y，screenX 根本不变；pywebview 下窗口才真的在动。
+    const px = electronRuntime
+      ? Number(model.x || 0)
+      : Number(window.screenX || 0) + Number(model.x || 0)
+    const py = electronRuntime
+      ? Number(model.y || 0)
+      : Number(window.screenY || 0) + Number(model.y || 0)
+
+    let jumped = false
+    if (phys.hasLast) {
+      // 传送检测：fitModel() 重算位置、换屏、轮询恢复都会让位置单帧跳很远。
+      // 真实拖动要单帧 >400px（≈24000px/s）才算跳变，正常甩动不会误判。
+      if (Math.hypot(px - phys.lastX, py - phys.lastY) > 400) jumped = true
+    }
+    if (jumped) resetPhysBaseline()
+    // ★ 速度用**3 帧窗口差分**而不是单帧差分（2026-11-10 实测加）：
+    //   鼠标事件与渲染帧不对齐，单帧差分会把"某帧没位移 / 某帧两倍位移"放大成
+    //   1e3~1e4 px/s² 的假加速度，匀速拖动时手臂一直抖（实测 7~15°）。
+    //   48ms 窗口（3 帧）足够平滑帧抖动，又不会像低通那样引入明显滞后。
+    phys.posHist.push({ t: now, x: px, y: py })
+    while (phys.posHist.length > 5) phys.posHist.shift()
+    let ivx = 0
+    let ivy = 0
+    let winMs = 0
+    if (!jumped && phys.posHist.length >= 3) {
+      const head = phys.posHist[phys.posHist.length - 3]
+      const tail = phys.posHist[phys.posHist.length - 1]
+      const span = (tail.t - head.t) / 1000
+      winMs = span * 1000
+      if (span > 0.006) {
+        ivx = (tail.x - head.x) / span
+        ivy = (tail.y - head.y) / span
+      }
+    }
+    phys.lastX = px
+    phys.lastY = py
+    phys.hasLast = true
+
+    // ---- ③-b 微分与滤波 ----
+    const prevVx = phys.vx
+    const prevVy = phys.vy
+    const kVel = 1 - Math.exp(-dt / 0.040)          // v 一阶低通 τ=40ms
+    phys.vx += (ivx - phys.vx) * kVel
+    phys.vy += (ivy - phys.vy) * kVel
+    const accelClamp = Number(petCfg('pet_accel_clamp')) || 60000
+    const kAcc = 1 - Math.exp(-dt / 0.090)          // a 一阶低通 τ=90ms（60ms 会把帧级抖动全放过去）
+    phys.ax += (clampNum((phys.vx - prevVx) / dt, -accelClamp, accelClamp) - phys.ax) * kAcc
+    phys.ay += (clampNum((phys.vy - prevVy) / dt, -accelClamp, accelClamp) - phys.ay) * kAcc
+
+    const speed = Math.hypot(phys.vx, phys.vy)
+    const accel = Math.hypot(phys.ax, phys.ay)
+    // 静默阈值：噪声不许让桌宠自己摇
+    const silent = speed < 200 && accel < 800
+
+    // ---- 权限判定（方案 §3.2 三条硬规则）----
+    // ⚠ **Idle 待机动作必须排除在 motionBusy 之外**（2026-11-10 真机实测踩到）：
+    //   mao 这类模型会反复重播 Idle（实测每 1.5~3s 一次），若把 Idle 也算"有动作在播"，
+    //   motionBusy 会恒为真 ⇒ 四肢层永久被禁用 ⇒ 手臂完全不动（等于这次改动全废）。
+    //   语义上也说得通：待机动作是"没有具体表演"，物理叠加是它的一部分，不存在抢 motion。
+    // ★ 2026-11-10 晚加固：原来只比对 `idleGroup` 一个字符串，而 da-feiyu 的 idleGroup 是
+    //   **空串**（它的待机动作挂在语义槽 idle 上）。空串 ⇒ 恒不相等 ⇒ motionBusy 恒真
+    //   ⇒ 大肥鱼的手臂物理一直是被禁用的（用户反馈的"手臂没生效"也包含这一层）。
+    //   改成"名字集合"判定：声明值 + 字面 idle/Idle + 语义槽解析出的真实动作名，任一命中即算待机。
+    const motionBusy = Boolean(lastMotionGroup)
+      && !String(lastMotionGroup).startsWith('procedural:')
+      && !idleMotionNameSet().has(String(lastMotionGroup))
+      && Date.now() - lastMotionPlayedAt < 2200
+    const proceduralBusy = Boolean(proceduralMotionHint)
+    const phaseLocked = Boolean(phaseExpressionLock)
+    // 表情/动作是"脸的主人"，脸与身体通道要让路；相位锁期间连抓取偏置都不许加
+    const faceBusy = motionBusy || proceduralBusy || phaseLocked
+    const grabbing = petPose === 'grabbed' || petPose === 'drag'
+
+    // ---- ③-c 速度 → 身体倾角（弹簧阻尼，ζ=0.55 ≈ 10% 过冲）----
+    if (petCfg('pet_drag_physics') && !phaseLocked) {
+      const leanK = Number(petCfg('pet_drag_lean_gain')) * 0.04
+      // ⚠ 上限按**参数量程**定，不按"好看的度数"定：真机实测 mao 的 ParamBodyAngleX
+      //   量程只有 ±10，±25° 的目标乘 0.55 权重 = ±13.75° 会一直顶到钳位（看起来是"卡住"）。
+      //   ±14 × 0.55 ≈ ±7.7°，留 2° 余量。
+      const tX = silent ? 0 : clampNum(-phys.vx * leanK, -14, 14)
+      const tY = silent ? 0 : clampNum(-phys.vy * leanK * 0.5, -8, 8)
+      const omega = 16
+      const zeta = 0.55
+      phys.leanXV += (omega * omega * (tX - phys.leanX) - 2 * zeta * omega * phys.leanXV) * dt
+      phys.leanX += phys.leanXV * dt
+      phys.leanYV += (omega * omega * (tY - phys.leanY) - 2 * zeta * omega * phys.leanYV) * dt
+      phys.leanY += phys.leanYV * dt
+      const leanWeight = faceBusy ? 0.25 : 0.55
+      addParameter('ParamBodyAngleX', phys.leanX, leanWeight)
+      addParameter('ParamBodyAngleY', phys.leanY * 0.8, leanWeight)
+      addParameter('ParamBodyAngleZ', phys.leanX * 0.3, leanWeight)
+    }
+
+    // ---- ③-d 加速度 + 重力 → 手臂单摆（三层串联）----
+    const rig = currentLimbRig()
+    const armEnabled = Boolean(petCfg('pet_pose_layer_enabled'))
+      && Boolean(petCfg('pet_arm_physics'))
+      && Boolean(rig)
+      && !motionBusy
+    // 诊断快照（复用同一个对象，避免每帧新建垃圾）：给 __mioPetDebug.interaction() 与 e2e 定位用
+    if (!phys.debug) phys.debug = { theta: 0 }
+    phys.debug.armEnabled = armEnabled
+    phys.debug.motionBusy = motionBusy
+    phys.debug.rigOk = Boolean(rig)
+    phys.debug.silent = silent
+    phys.debug.phaseLocked = phaseLocked
+    phys.debug.theta = 0
+    phys.debug.armOut = 0
+    phys.debug.armSpan = 0
+    // 采样诊断：帧计数 / dt / 当前采样点 / 是否被判为"传送" / 窗口长度。
+    // 手臂不动时先看这五个值 —— 帧不在跑、采样点不变、还是被判跳变，一眼能分开。
+    phys.debug.frames = (Number(phys.debug.frames) || 0) + 1
+    phys.debug.dt = Number(dt.toFixed(4))
+    phys.debug.px = Number(px.toFixed(1))
+    phys.debug.py = Number(py.toFixed(1))
+    phys.debug.jumped = jumped
+    phys.debug.hist = phys.posHist.length
+    phys.debug.ivx = Number(ivx.toFixed(1))
+    phys.debug.winMs = Number(winMs.toFixed(1))
+    phys.debug.group = String(lastMotionGroup || '')
+    phys.debug.sinceSec = Number(((Date.now() - lastMotionPlayedAt) / 1000).toFixed(1))
+
+    if (armEnabled) {
+      const lengthM = Math.max(0.06, Number(petCfg('pet_arm_length_m')) || 0.14)
+      const omega0 = Math.sqrt(ARM_G_PX / (lengthM * ARM_PX_PER_M))   // 0.14m → 8.4 rad/s ≈ 1.33Hz
+      const zeta = clampNum(Number(petCfg('pet_arm_damping')) || 0.3, 0.05, 1)
+      const gain = Number(petCfg('pet_arm_gain')) || 1.9
+      // ★ 口径变更（2026-11-10 晚）：pet_arm_max_ratio 现在是"极限摆角时占**满量程 span** 的比例"。
+      //   旧口径乘的是 half（非对称量程的小的一侧），实际写入量只有量程 2%，肉眼不可见。
+      //   0.45 → 肩 0.45×0.55 = 0.2475 span，权重 0.7 后占量程 17%，与身体倾角同量级。
+      const maxRatio = clampNum(Number(petCfg('pet_arm_max_ratio')) || 0.6, 0.05, 0.9)
+      // ★ 加速度死区：鼠标事件与渲染帧不对齐，会让"匀速拖动"也产生假加速度。
+      //   ⚠ 2026-11-10 晚修正：原来定 4000 px/s²，真机实测**真人拖动的低通后加速度
+      //   平均只有 3.4e3**（拖 1369px/s 时实测 ax = 3423）—— 死区比信号还大，
+      //   等于把手臂整条通路吃光（这就是"手臂摆动没生效"的第二层原因）。
+      //   现在降到 800：帧抖动（3-frame 窗口 + 90ms 低通后只剩几百）照样被吃掉，
+      //   而真实拖动的 3e3~1e4 完整通过。想更钝/更灵可调这个键。
+      const accelDeadzone = Math.max(0, Number(petCfg('pet_accel_deadzone')) || 0)
+      const axEff = Math.sign(phys.ax) * Math.max(0, Math.abs(phys.ax) - accelDeadzone)
+      const ayEff = Math.sign(phys.ay) * Math.max(0, Math.abs(phys.ay) - accelDeadzone)
+      // 表观重力：(-ax, G - ay)，屏幕 y 向下为正 → 往右猛拖，手臂往左下甩
+      const gAppY = Math.max(2000, ARM_G_PX - ayEff)
+      const thetaTarget = silent || phaseLocked
+        ? 0
+        : clampNum(Math.atan2(-axEff, gAppY) * gain, -ARM_THETA_MAX, ARM_THETA_MAX)
+      if (phys.debug) phys.debug.theta = Number(thetaTarget.toFixed(4))
+
+      // 串联滞后的目标队列（肘 60ms / 腕 120ms）
+      phys.thetaHist.push({ t: now, v: thetaTarget })
+      while (phys.thetaHist.length && now - phys.thetaHist[0].t > 400) phys.thetaHist.shift()
+      const thetaAt = (delayMs) => {
+        const at = now - delayMs
+        for (let i = phys.thetaHist.length - 1; i >= 0; i -= 1) {
+          if (phys.thetaHist[i].t <= at) return phys.thetaHist[i].v
+        }
+        return thetaTarget
+      }
+
+      // 抓取偏置缓入/缓出（300ms 时间常数）；**不写死姿态**，拎着不动时手臂自然下垂，一动就甩
+      const biasGoal = grabbing && !phaseLocked ? 1 : 0
+      phys.grabBias += (biasGoal - phys.grabBias) * (1 - Math.exp(-dt / 0.12))
+      // 静止呼吸摆：左 2% 量程 × sin(2πt/4.2s)，右相位差 0.4s（不进积分器）
+      phys.breathT += dt
+      const breathL = Math.sin((phys.breathT / 4.2) * Math.PI * 2)
+      const breathR = Math.sin(((phys.breathT - 0.4) / 4.2) * Math.PI * 2)
+
+      const chain = [
+        { joint: 'shoulder', delay: 0, omegaMul: 1.0, ratio: 0.55 },
+        { joint: 'elbow', delay: 60, omegaMul: 1.4, ratio: 0.30 },
+        { joint: 'wrist', delay: 120, omegaMul: 1.8, ratio: 0.15 },
+      ]
+
+      for (const side of ['L', 'R']) {
+        const breath = side === 'L' ? breathL : breathR
+        for (let i = 0; i < chain.length; i += 1) {
+          const step = chain[i]
+          const paramId = rig[side][step.joint]
+          if (!paramId) continue
+          const state = phys.arm[side][i]
+          const target = thetaAt(step.delay)
+          const omega = omega0 * step.omegaMul
+          // a = ω²(target - x) - 2ζω·x'
+          const angularAccel = omega * omega * (target - state.x) - 2 * zeta * omega * state.v
+          state.v += angularAccel * dt
+          state.x += state.v * dt
+          // 极端帧钳制，防止数值发散把手臂甩飞。
+          // 允许 1.3 倍过冲（ζ=0.30 的物理过冲是"甩出去再回来"的手感来源，截断就没味了），
+          // 但**输出值**仍钳在 ±ARM_THETA_MAX（见下方 angleForOutput）。
+          state.x = clampNum(state.x, -ARM_THETA_MAX * 1.3, ARM_THETA_MAX * 1.3)
+          state.v = clampNum(state.v, -40, 40)
+
+          const range = paramRange(paramId)
+          // 物理摆：权重 0.70（方案 §3.2 权重表）
+          // ⚠ 单摆是二阶系统，ζ=0.30 时过冲约 37%：thetaTarget 已经钳到 ±22°，
+          //   但 state.x 仍会冲过头（实测 peak 25°）。输出前再钳一次 ——
+          //   "宁可甩到顶，也不要袖子裂开"（方案 §3.2 美术边界）。
+          const angleForOutput = clampNum(state.x, -ARM_THETA_MAX, ARM_THETA_MAX)
+          const swayValue = armParamValue(angleForOutput, range, maxRatio * step.ratio)
+          // 权重 0.85（2026-11-10 晚，原 0.70）：实测真人拖动的低通加速度 ax ≈ 4e3~5e3，
+          // 对应摆角只有 10°（22° 是硬上限），再乘 0.70 权重后参数只动 4.7% 量程 —— 看不见。
+          // 现在 0.85 权重 + gain 1.9 + maxRatio 0.6，典型拖动约 13% 量程、极限约 28%。
+          addParameter(paramId, swayValue, 0.85)
+          // 抓取偏置：肩 +10%、肘 -6% 量程，权重 0.85（缓入）
+          if (i === 0) addParameter(paramId, 0.10 * range.span, 0.85 * phys.grabBias)
+          else if (i === 1) addParameter(paramId, -0.06 * range.span, 0.85 * phys.grabBias)
+          // 呼吸摆：只在肩，2% 量程
+          if (i === 0) addParameter(paramId, breath * 0.02 * range.span, 0.60)
+          // 诊断：记录**实际写入参数的量**（含权重），供 e2e 断言"真的动了"，
+          // 而不是只断言物理角 —— 旧版正是"物理角 25° 但参数只写 0.85"才漏掉的。
+          if (side === 'L' && i === 0) {
+            phys.debug.armOut = Number((swayValue * 0.85).toFixed(3))
+            phys.debug.armSpan = Number(range.span.toFixed(1))
+          }
+        }
+      }
+    }
+
+    // ---- ③-e 三层视线（眼 / 头 / 身）----
+    // 眼永远开（成本最低、最像活物）；头在动作/表情接管时降权让路；拖动时身归物理层。
+    //
+    // ⚠ 2026-11-10 晚修正（用户反馈"跟随鼠标没以前灵敏了"，实测确认不是错觉）：
+    //   库原生 focus 的口径是 `updateFocus()`（cubism4.min.js），**全部 weight = 1**：
+    //     addParameterValueById(ParamEyeBallX, x)        → ±1    = 100% 量程
+    //     addParameterValueById(ParamAngleX, 30 * x)     → ±30   = 100% 量程
+    //     addParameterValueById(ParamBodyAngleX, 10 * x) → ±10   =  33% 量程
+    //   初版为了"分层别过头"写成了 eye 0.9×0.60、head 30×0.30：
+    //     等于眼睛 54%、头 30%；而光标正常活动区（trkX≈0.3）更惨，只有 16% / 9%。
+    //   真机观感就是"跟着鼠标走变迟钝"。现在全部回到库口径，再乘统一倍率 pet_track_gain
+    //   （想更含蓄就 localStorage 设 0.6，不用改代码）。
+    if (petCfg('pet_track_layers')) {
+      // 库的 focusController 是"累加"式的：一旦被调过（切开关、换跟随模式）就会每帧
+      // 继续 add 旧值。这里在切回三层模式的瞬间把它归零一次，否则视线会永远偏一边。
+      if (!trackFocusCleared) {
+        trackFocusCleared = true
+        try { model.internalModel?.focusController?.focus?.(0, 0, true) } catch (_) {}
+      }
+    } else {
+      trackFocusCleared = false
+    }
+    if (petCfg('pet_track_layers') && settings.live2d_follow_cursor !== false && cursorTrackPoint) {
+      const bounds = model.getBounds()
+      if (bounds && bounds.width > 0 && bounds.height > 0) {
+        // ---- 稳定基准（2026-11-10 三次修正）----
+        // 直接用 getBounds() 当分母有两个毛病：
+        //   ① 呼吸/物理/动作让宽高每帧抖 ±1~3px，归一化目标跟着抖，头就一直微晃；
+        //   ② idle 动作本身带位移，基准跟着飘 = 头被"带着走"。
+        // 对中心与半宽做慢速低通（τ=320ms）：真实窗口移动/换尺寸仍然跟得上（<0.5s），
+        // 呼吸级别的抖动被吃掉。这是"摆头太灵敏"里最容易被忽略的一半。
+        const b = phys.basis
+        const rawCx = bounds.x + bounds.width / 2
+        const rawCy = bounds.y + bounds.height / 2
+        const rawHalfW = Math.max(60, bounds.width * 0.5)
+        const rawHalfH = Math.max(60, bounds.height * 0.5)
+        if (!b.ready) {
+          b.cx = rawCx; b.cy = rawCy; b.halfW = rawHalfW; b.halfH = rawHalfH; b.ready = true
+        } else {
+          const kBasis = 1 - Math.exp(-dt / 0.32)
+          b.cx += (rawCx - b.cx) * kBasis
+          b.cy += (rawCy - b.cy) * kBasis
+          b.halfW += (rawHalfW - b.halfW) * kBasis
+          b.halfH += (rawHalfH - b.halfH) * kBasis
+        }
+        const nx = clampNum((cursorTrackPoint.x - b.cx) / b.halfW, -1, 1)
+        const ny = clampNum((cursorTrackPoint.y - b.cy) / b.halfH, -1, 1)
+        const gainCfg = Number(petCfg('pet_track_gain'))
+        const trackGain = clampNum(Number.isFinite(gainCfg) ? gainCfg : 0.75, 0.2, 1.6)
+        // 头部额外收敛：眼球转满没人觉得夸张，头转满 30° 就是"甩头"。
+        // 拆成两个键才能做到"眼睛跟手、头稳住"——只压 gain 会把眼睛一起弄木。
+        const headRatio = clampNum(Number(petCfg('pet_track_head_ratio')) || 0.6, 0.15, 1)
+        const smoothMs = clampNum(Number(petCfg('pet_track_smooth_ms')) || 85, 16, 200)
+        const kTrack = 1 - Math.exp(-dt / (smoothMs / 1000))
+        phys.trkX += (nx - phys.trkX) * kTrack
+        phys.trkY += (ny - phys.trkY) * kTrack
+        // 眼：跟 gain 走（默认 75% 量程）。眼球是"注意力"，弱了就像没在看。
+        addParameter('ParamEyeBallX', phys.trkX * trackGain, 1.0)
+        addParameter('ParamEyeBallY', -phys.trkY * trackGain, 1.0)
+        // 头：库口径 30× 再乘 headRatio（默认 0.6 ⇒ 满偏 13.5°）。
+        // 动作/表情占脸时再降到 0.35 —— 让路但**不完全禁用**（一刀切禁用观感像卡住）。
+        const headWeight = (faceBusy ? 0.35 : 1.0) * headRatio
+        addParameter('ParamAngleX', phys.trkX * 30 * trackGain, headWeight)
+        addParameter('ParamAngleY', -phys.trkY * 30 * trackGain, headWeight)
+        // 倾斜：库是 x*y*-30，但库的输入是 atan2 圆周归一化（x²+y²=1），
+        // 我们是矩形各自归一化，(1,1) 角部会出现两倍，所以这里打 0.6。
+        addParameter('ParamAngleZ', -phys.trkX * phys.trkY * 30 * trackGain, headWeight * 0.6)
+        // 身：库口径 10×，同样跟 headRatio（身体甩起来比头更违和）；拖动时归物理层管
+        if (!pointerDown) {
+          addParameter('ParamBodyAngleX', phys.trkX * 10 * trackGain,
+            (faceBusy ? 0.3 : 0.85) * headRatio)
+        }
+        // 探针：本帧真正写进模型的量（= 值 × 权重）。这是"用户看得见的东西"，
+        // 只断言中间物理量 trkX 会漏掉"物理对了但写进去很小"的情况（2026-11-10 教训）。
+        if (phys.debug) {
+          phys.debug.eyeOut = Number((phys.trkX * trackGain).toFixed(3))
+          phys.debug.headOut = Number((phys.trkX * 30 * trackGain * headWeight).toFixed(2))
+          phys.debug.trackGain = trackGain
+          phys.debug.headRatio = headRatio
+          phys.debug.smoothMs = smoothMs
+        }
+      }
+    }
+
+    // 视线诊断探针（复用 phys.debug，无每帧新建开销）：
+    // 用户反馈"跟随不如以前灵敏"时，这一组数字能一眼分出是
+    // ①目标没送到（trkX 恒 0）②送到了但被 faceBusy 挡住 ③送到了但写得太弱（trkX≈1 而参数只动一点）。
+    if (phys.debug) {
+      phys.debug.faceBusy = faceBusy
+      phys.debug.trkX = Number(phys.trkX.toFixed(3))
+      phys.debug.trkY = Number(phys.trkY.toFixed(3))
+      phys.debug.lookOn = Boolean(petCfg('pet_track_layers')) && settings.live2d_follow_cursor !== false
+      phys.debug.hasTarget = Boolean(cursorTrackPoint)
+    }
+
+    // ---- ④-b released → idle ----
+    if (petPose === 'released' && now > petPoseReleaseAt) setPetPose('idle')
+  }
+
+  // 首次拿到模型后挂钩子（换模型不用重挂：app.render 是应用级，不随模型变）
+  function ensureInteractionHooks() {
+    hookShadowSampling()
+  }
+
+  // 初始姿态：CSS 与剪影层都读这个属性，不给"未定义态"留空档
+  root.dataset.petPose = 'idle'
+
   // ---- 每帧参数写入（唯一入口）----
   // 必须发生在 beforeModelUpdate：此时 motion/物理已算完，参数写入只影响本帧，
   // 随后 loadParameters() 会回滚，不会跨帧累积。
@@ -1224,6 +2140,9 @@
     setParameter('ParamCheek', emotion.cheek, 0.5)
     setParameter('ParamAngleZ', emotion.angle, 0.15)
     updateProceduralMotion()
+    // ★ 2D 交互层（手臂单摆 / 身体倾角 / 三层视线）挂在同一钩子里：
+    //   此时 motion 与物理已算完、参数尚未 loadParameters 回滚，写入只影响本帧。
+    updateInteractionLayer()
 
     let nextMouth = 0
     let nextFormPerturb = 0
@@ -2665,6 +3584,21 @@
     }
     const previousModel = selectedModelId()
     settings = { ...settings, ...(nextSettings || {}) }
+    // ★ 滚轮缩放的本地宽限期（2026-11-10）：
+    //   handleWheelZoom 先改本地 settings + fitModel 立即生效，140ms 后才把值 PATCH 到后端。
+    //   这中间若 pollStatus（每 5s）带着**旧尺寸**到达，就会把尺寸和滑块一起弹回去
+    //   —— 实测表现为"滚了几下，过一会儿又变回原来大小"。
+    //   用和 modelSwitchTarget 同一套思路：宽限期内以本地值为准。
+    if (localSizeLockUntil && Date.now() < localSizeLockUntil) {
+      settings.pet_size_percent = localSizePercent
+    }
+    // ★ 位置的本地宽限期（2026-11-10 晚）：同 size 的道理。拖动/滚轮刚写好的位置，
+    //   在 PATCH 落地前会被 5s 轮询或 settings_changed 带回的旧值覆盖，
+    //   而 applySettings 末尾又必然 fitModel() ⇒ 模型被弹回旧位置（用户看到的是"位置不断闪移"）。
+    if (localPosLockUntil && Date.now() < localPosLockUntil) {
+      settings.position_x = localPosX
+      settings.position_y = localPosY
+    }
     // 节奏类设置（话痨程度/自语/微表情）变了 → 立即按新节奏重排。
     // ⚠ 必须按**值变化**判重：applySettings 每 5s 被整包调用一次，
     //   按"键存在"重排会把定时器每 5s 清零一次 ⇒ 永远等不到第一次自语。
@@ -4592,7 +5526,9 @@
       galleryOpen = Boolean(g && !g.hidden)
     } catch (_) {}
     const opacityOpen = Boolean(opacityPanel && !opacityPanel.hidden)
-    const open = !contextMenu.hidden || !sizePanel.hidden || galleryOpen || opacityOpen
+    // ★ 径向菜单（2026-11-10）：漏了它就会出现"鼠标一离开模型，菜单立刻点不动"
+    const pieOpen = Boolean(pieMenu && !pieMenu.hidden)
+    const open = !contextMenu.hidden || !sizePanel.hidden || galleryOpen || opacityOpen || pieOpen
     if (open === lastUiOpenReport) return
     lastUiOpenReport = open
     window.mioDesktop.setUiOpen(open)
@@ -4610,7 +5546,7 @@
     if (passThroughFrame && !force) return
     passThroughFrame = window.requestAnimationFrame(() => {
       passThroughFrame = null
-      const menuOpen = !contextMenu.hidden || !sizePanel.hidden
+      const menuOpen = !contextMenu.hidden || !sizePanel.hidden || !pieMenu.hidden
       const x = Number(event?.clientX ?? -10000)
       const y = Number(event?.clientY ?? -10000)
       setInteractive(menuOpen || Boolean(pointerDown) || pointHitsModel(x, y))
@@ -4624,7 +5560,11 @@
       const { clientX, clientY } = event
       cursorFocusFrame = window.requestAnimationFrame(() => {
         cursorFocusFrame = null
-        if (model && settings.live2d_follow_cursor) model.focus(clientX, clientY)
+        if (!model || !settings.live2d_follow_cursor) return
+        // ★ 三层视线是 opt-in（默认 false）：开着时交互层按眼/头/身分层写参数，
+        //   就不让库的 focus() 再"一把梭"——两套同时写会叠加成过头的转头。
+        setTrackCursor(clientX, clientY)
+        if (!petCfg('pet_track_layers')) focusCursor(clientX, clientY)
       })
     }
     updateMousePassThrough(false, event)
@@ -4672,6 +5612,10 @@
     }
     dragged = false
     root.classList.add('dragging')
+    // ★ 抓取状态机（2026-11-10）：按下即刻进入 grabbed —— 不等位移。
+    //   这是"抓取锁"的观感来源：单击也有被拎起来的反应（手臂下垂 + 剪刀影子）。
+    //   锁定位置 / SHIFT 模式下也进（那两个开关只禁拖动，不禁姿态）。
+    enterGrabPose()
     canvas.setPointerCapture(event.pointerId)
     setInteractive(true)
     // A 档交互反馈：按压音 + Q 弹（点击模型本体，非拖动开始）
@@ -4690,6 +5634,8 @@
       // ★ 锁定 / SHIFT 未按下时：标记为"想拖但被禁止"，不算拖动、不移动模型
       if (pointerDown.canDrag) dragged = true
     }
+    // 位移过阈值 → grabbed 转 drag（剪影与物理从这里开始真正跟手）
+    if (dragged) setPetPose('drag')
     // 记录速度（供松手惯性用）：最近一段位移/时间
     const now = Date.now()
     const dt = Math.max(1, now - pointerDown.lastT)
@@ -4704,6 +5650,15 @@
       if (pointerDown.canDrag) {
         model.x = pointerDown.modelX + dx
         model.y = pointerDown.modelY + dy
+        // ★ 拖动过程中就把位置写回 settings 并上锁（2026-11-10 晚）：
+        //   settings.position_* 是 fitModel 的唯一位置来源，而 fitModel 每 5s 至少跑一次
+        //   （pollStatus → applySettings → fitModel）。拖动期间若不更新它，
+        //   下一次 fitModel 会按"拖动前"的位置重算 ⇒ 拖着拖着被弹回去。
+        //   滚轮缩放同理：它拿真实左上角当锚点，settings 是新的话才不会跳。
+        const box = currentModelBox()
+        settings.position_x = Math.round(box.left)
+        settings.position_y = Math.round(box.top)
+        lockLocalPosition(box.left, box.top, 1200)
       }
       updateSpeechBubblePosition()
       updateLockControlAnchor()
@@ -4722,6 +5677,9 @@
     pointerDown = null
     dragged = false
     root.classList.remove('dragging')
+    // ★ 抓取状态机（2026-11-10）：released 保持 350ms（抓取锁）+ 落地冲击。
+    //   冲击用松手时的竖直速度 —— 向下甩得多，手臂就往上甩得多。
+    exitGrabPose(Number(interaction.vy || 0))
     // A 档交互反馈：释放音（与按压音成对，构成"咔哒"手感）
     petSound('release')
     const bridge = await waitForBridge()
@@ -4752,6 +5710,8 @@
       const nextY = next.y
       settings.position_x = nextX
       settings.position_y = nextY
+      // 位置锁定：松手后 PATCH 落地前的轮询/广播不许把位置盖回旧值（否则会"闪回一次"）
+      lockLocalPosition(nextX, nextY, 2000)
       request('/api/companion/position', {
         method: 'PATCH',
         body: JSON.stringify({ x: nextX, y: nextY }),
@@ -4874,10 +5834,507 @@
     } catch (_) { /* 打开失败不影响桌宠本体 */ }
   })
 
-  document.addEventListener('contextmenu', (event) => {
-    event.preventDefault()
-    if (clickThroughLocked()) return
-    if (electronRuntime && !pointHitsModel(event.clientX, event.clientY)) return
+  // ════════════════════════════════════════════════════════════════════════
+  // ⑦ 径向菜单（Tasty Pie Menu 式，2026-11-10）
+  //
+  // 第一原则：**几何恒定，内容可变。**
+  //   · 主环永远 8 个 45° 扇区，顺序硬编码在 PIE_SLOTS，永不按内容重排/增删
+  //   · 动态项（插件项、被状态隐藏的核心子项）只进二级环
+  //   · 空槽不挖洞：回落 fallback 内容，或整槽进禁用态（保留角度与位置）
+  //
+  // code review 守卫：renderMainRing 里**禁止**出现 items.length / pluginCount 之类分支。
+  // 一旦出现，就等于把"几何随内容变"的坑重新埋回来（见方案 §3.7 与 M3 验收）。
+  //
+  // 行为复用：所有核心项都通过 runCoreMenuAction() 派发 click 给 nav#context-menu 的
+  // 同名按钮 —— 业务逻辑（含设置持久化、面板定位）一行都不复制。
+  // ════════════════════════════════════════════════════════════════════════
+
+  const PIE_NS = 'http://www.w3.org/2000/svg'
+  const PIE_SLOT_COUNT = 8
+  // 2026-11-10 晚：用户反馈"菜单再小一点、精细一点"。
+  // 容器从 440 → 384，环半径 128 → 88，环厚 46 → 32，图标 22 → 15px，圆心 56 → 44px。
+  // 容器边长必须容得下**最大**半径下的二级环：R(124) + 44 + 19 = 187 → 374，取 384。
+  const PIE_BOX = 384
+  const PIE_MID = PIE_BOX / 2
+  const PIE_RING_THICKNESS = 32     // 环厚（radius - inner）
+  const PIE_ICON_SCALE = 0.62       // 图标按 24×24 网格绘制，缩放后约 15px
+
+  // 槽位表：长度恒为 8（12 点起顺时针）。改内容可以，改长度/顺序不行。
+  const PIE_SLOTS = [
+    { id: 'chat', label: '对话', icon: 'chat' },      // 1  -90°~-45°
+    { id: 'avatar', label: '形象', icon: 'avatar' },  // 2  -45°~0°
+    { id: 'look', label: '外观', icon: 'eye' },       // 3   0°~45°
+    { id: 'chan', label: '显示', icon: 'bubble' },    // 4  45°~90°
+    { id: 'badge', label: '状态', icon: 'badge' },    // 5  90°~135°
+    { id: 'more', label: '更多', icon: 'more' },      // 6  135°~180°
+    { id: 'ext', label: '扩展', icon: 'plug' },       // 7  180°~225°（唯一流动槽）
+    { id: 'misc', label: '备用', icon: 'star' },      // 8  225°~270°（预留 → 禁用态）
+  ]
+
+  const PIE_ICONS = {
+    chat: 'M4 5.5h16a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H10.5L6 20.5v-4H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z',
+    avatar: 'M12 11.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM4.5 20.5c0-3.6 3.4-5.5 7.5-5.5s7.5 1.9 7.5 5.5',
+    eye: 'M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+    bubble: 'M7.5 4.5h11a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-1.6M3 9.5h10a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7l-4 3v-3a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z',
+    badge: 'M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.4 6.8 19.1l1-5.8L3.5 9.2l5.9-.9z',
+    more: 'M5.5 12h13M12 5.5v13',
+    plug: 'M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0V8zM12 17v3.5',
+    star: 'M12 3.5l8.5 8.5-8.5 8.5L3.5 12z',
+  }
+
+  let pieOpen = false
+  let pieHotSlot = ''
+  let pieHotSince = 0
+  let pieSubSlot = ''
+  let pieLastPoint = { x: 0, y: 0 }
+  let pieKeyIndex = -1
+  let pieExitHoldTimer = null
+
+  function pieRadius() {
+    return clampNum(Number(petCfg('pet_menu_radius')) || 88, 76, 124)
+  }
+
+  function pieSectorPath(cx, cy, rInner, rOuter, a0, a1) {
+    const pt = (r, a) => [cx + r * Math.cos(a), cy + r * Math.sin(a)]
+    const [x0, y0] = pt(rOuter, a0)
+    const [x1, y1] = pt(rOuter, a1)
+    const [x2, y2] = pt(rInner, a1)
+    const [x3, y3] = pt(rInner, a0)
+    return `M${x0} ${y0}A${rOuter} ${rOuter} 0 0 1 ${x1} ${y1}`
+      + `L${x2} ${y2}A${rInner} ${rInner} 0 0 0 ${x3} ${y3}Z`
+  }
+
+  // 二级环内容（**唯一允许动态**的地方；每次打开/点开都重新取，不缓存上一轮结果）
+  function pieSubItems(slotId) {
+    if (slotId === 'look') {
+      return [
+        { action: 'size', label: '桌宠大小' },
+        { action: 'opacity', label: '不透明' },
+      ]
+    }
+    if (slotId === 'chan') {
+      const bubbleOn = settings.live2d_speech_bubble_enabled !== false
+      const stripApi = window.__mioPetStrip
+      const dismissed = Boolean(stripApi && stripApi.isDismissed())
+      const streamOff = settings.live2d_stream_text_enabled === false || dismissed
+      return [
+        { action: 'speech-bubble', label: bubbleOn ? '隐藏气泡' : '显示气泡', on: bubbleOn },
+        { action: 'stream-bubble', label: streamOff ? '显示流式' : '隐藏流式', on: !streamOff },
+        { action: 'strip', label: '横条开关', on: !dismissed },
+      ]
+    }
+    if (slotId === 'badge') {
+      const badgeOn = agentBadgeEnabled()
+      const list = [
+        { action: 'agent-badge', label: badgeOn ? '隐藏徽标' : '显示徽标', on: badgeOn },
+      ]
+      // 徽标本体隐藏时，上下文子项没有意义（与旧菜单的 hidden 判定同源）
+      if (badgeOn) list.push({ action: 'ctx-meter', label: '上下文', on: ctxMeterEnabled() })
+      return list
+    }
+    if (slotId === 'more') {
+      return [
+        { action: '__reset-position', label: '回正位置' },
+        { action: '__about', label: '关于桌宠' },
+      ]
+    }
+    if (slotId === 'ext') {
+      const items = (window.__mioPluginBus ? window.__mioPluginBus.getMenuItems() : []) || []
+      if (!items.length) {
+        // 0 个插件也要有内容：回落"去市场看看"，绝不把槽挖成洞
+        return [{ action: '__market', label: '暂无插件·市场', fallback: true }]
+      }
+      return items.map((item) => ({
+        action: String(item.action || ''),
+        label: String(item.label || item.action || ''),
+      })).filter((item) => item.action)
+    }
+    return null   // chat / avatar 直接执行；misc 无内容 → 禁用态
+  }
+
+  // 槽是否可用（chat/avatar 恒可用；misc 空 → 禁用态，但角度与位置原样保留）
+  function pieSlotEnabled(slotId) {
+    if (slotId === 'chat' || slotId === 'avatar') return true
+    const items = pieSubItems(slotId)
+    return Boolean(items && items.length)
+  }
+
+  function pieSetCenterLabel(text) {
+    if (pieCenterLabel) pieCenterLabel.textContent = String(text || 'Mio')
+  }
+
+  // 主环渲染：**只读常量**。这里出现任何 items.length 分支都是 bug。
+  function renderMainRing() {
+    const radius = pieRadius()
+    const inner = Math.max(24, radius - PIE_RING_THICKNESS)
+    const fragment = document.createDocumentFragment()
+    for (let i = 0; i < PIE_SLOT_COUNT; i += 1) {
+      const slot = PIE_SLOTS[i]
+      const enabled = pieSlotEnabled(slot.id)
+      // 细缝：环变薄之后 0.8° 的缝看起来偏大，收到 0.6°（0.0105rad）更"精细"
+      const a0 = ((-90 + 45 * i) * Math.PI) / 180 + 0.0105
+      const a1 = ((-90 + 45 * (i + 1)) * Math.PI) / 180 - 0.0105
+      const path = document.createElementNS(PIE_NS, 'path')
+      path.setAttribute('d', pieSectorPath(PIE_MID, PIE_MID, inner, radius, a0, a1))
+      path.setAttribute('class', `pie-sec${enabled ? '' : ' is-disabled'}`)
+      path.dataset.slot = slot.id
+      fragment.appendChild(path)
+
+      const mid = ((-90 + 45 * i + 22.5) * Math.PI) / 180
+      const ringR = (inner + radius) / 2
+      const iconX = PIE_MID + ringR * Math.cos(mid)
+      const iconY = PIE_MID + ringR * Math.sin(mid)
+      const g = document.createElementNS(PIE_NS, 'g')
+      // 用 scale 缩放而不是改路径：路径保持 24×24 网格可读，
+      // 缩放后 stroke-width 也一起变细（1.6 × 0.62 ≈ 1px），正好是"精细"要的效果。
+      g.setAttribute('transform',
+        `translate(${iconX} ${iconY}) scale(${PIE_ICON_SCALE}) translate(-12 -12)`)
+      const icon = document.createElementNS(PIE_NS, 'path')
+      icon.setAttribute('d', PIE_ICONS[slot.icon] || PIE_ICONS.star)
+      icon.setAttribute('class', `pie-icon${enabled ? '' : ' is-disabled'}`)
+      g.appendChild(icon)
+      fragment.appendChild(g)
+    }
+    pieSvg.replaceChildren(fragment)
+  }
+
+  // 主题同步：打开瞬间抄气泡的四个调色板变量 + accent。
+  // 切皮肤/主题后**不需要事件** —— 每次打开重算即可（零耦合，见方案 §3.7）。
+  function syncPieTheme() {
+    if (!pieMenu) return
+    try {
+      const cs = getComputedStyle(speechBubble)
+      const mapping = {
+        '--pie-bg': '--bubble-bg',
+        '--pie-border': '--bubble-border',
+        '--pie-ink': '--bubble-ink',
+        '--pie-accent': '--bubble-accent',
+      }
+      for (const [to, from] of Object.entries(mapping)) {
+        const value = cs.getPropertyValue(from)
+        if (value && value.trim()) pieMenu.style.setProperty(to, value.trim())
+      }
+      const accent = speechBubble?.dataset?.agentAccent || ''
+      if (accent) pieMenu.dataset.agentAccent = accent
+      else delete pieMenu.dataset.agentAccent
+    } catch (_) {}
+  }
+
+  function updatePieHover(slotId) {
+    const next = String(slotId || '')
+    if (pieHotSlot === next) return
+    pieHotSlot = next
+    pieHotSince = performance.now()
+    if (pieSvg) {
+      pieSvg.querySelectorAll('.pie-sec').forEach((el) => {
+        el.classList.toggle('is-hot', el.dataset.slot === next)
+      })
+    }
+    // 文字标签只在 hover 时出现在圆心区（默认显示 "Mio"）
+    const slot = PIE_SLOTS.find((item) => item.id === next)
+    const centerMode = String(petCfg('pet_menu_center') || 'agent')
+    if (slot && pieSlotEnabled(next)) pieSetCenterLabel(slot.label)
+    else pieSetCenterLabel(centerMode === 'none' ? '' : 'Mio')
+  }
+
+  function closePieSub() {
+    pieSubSlot = ''
+    if (pieSub) {
+      pieSub.hidden = true
+      pieSub.replaceChildren()
+    }
+    if (pieMenu) pieMenu.classList.remove('is-sub')
+  }
+
+  // 复用旧竖排菜单的全部业务逻辑：派发一个**带坐标**的 click，
+  // 这样 sizePanel / opacityPanel 会定位到光标处（而不是左上角）。
+  function runCoreMenuAction(action) {
+    const id = String(action || '')
+    if (!id) return false
+    if (id === '__reset-position') {
+      resetToDefaultPosition().catch(() => {})
+      return true
+    }
+    if (id === '__about') {
+      showSpeechBubble(`Mao · DSH 专用 Live2D 桌宠（${currentModelId || '未加载'}）`, 3600, `about-${Date.now()}`)
+      return true
+    }
+    if (id === '__market') {
+      showSpeechBubble('插件市场在 MIO 管理窗 · 插件市场', 3600, `market-${Date.now()}`)
+      return true
+    }
+    const button = contextMenu.querySelector(`button[data-action="${id}"]`)
+    if (!button) {
+      // 插件声明的菜单项在旧竖排菜单里没有对应按钮（它们只有 action 名）。
+      // 走 Document 级事件，让插件自己接；不接就提示，绝不"点了没反应"。
+      try {
+        document.dispatchEvent(new CustomEvent('mio-pet-menu-action', { detail: { action: id } }))
+      } catch (_) {}
+      showSpeechBubble(`「${id}」由插件提供，暂无入口`, 2600)
+      return false
+    }
+    button.dispatchEvent(new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      clientX: pieLastPoint.x,
+      clientY: pieLastPoint.y,
+    }))
+    return true
+  }
+
+  function openPieSub(slotId, items) {
+    if (!pieSub) return
+    pieSubSlot = slotId
+    pieSub.replaceChildren()
+    const radius = pieRadius()
+    const subR = radius + 44
+    const total = items.length
+    for (let i = 0; i < total; i += 1) {
+      const item = items[i]
+      // N 项 → 360/N 等分；N=1 时单个按钮正上方，不画环
+      const angle = total === 1 ? -Math.PI / 2 : ((360 / total) * i - 90) * (Math.PI / 180)
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = `pie-sub-item${item.on === false ? ' is-off' : ''}`
+      button.style.left = `${PIE_MID + subR * Math.cos(angle)}px`
+      button.style.top = `${PIE_MID + subR * Math.sin(angle)}px`
+      button.textContent = item.label
+      button.title = item.label
+      button.addEventListener('click', (event) => {
+        event.stopPropagation()
+        closePieMenu()
+        runCoreMenuAction(item.action)
+      })
+      pieSub.appendChild(button)
+    }
+    pieSub.hidden = false
+    pieMenu.classList.add('is-sub')
+    // 点开的槽保持高亮，其余压暗（CSS .pie-menu.is-sub）
+    if (pieSvg) {
+      pieSvg.querySelectorAll('.pie-sec').forEach((el) => {
+        el.classList.toggle('is-hot', el.dataset.slot === slotId)
+      })
+    }
+  }
+
+  function activatePieSlot(slotId) {
+    if (!pieSlotEnabled(slotId)) {
+      showSpeechBubble('当前不可用', 1600)
+      return
+    }
+    if (slotId === 'chat' || slotId === 'avatar') {
+      // 直接执行，不展开二级环
+      closePieMenu()
+      runCoreMenuAction(slotId === 'chat' ? 'chat' : 'gallery')
+      return
+    }
+    const items = pieSubItems(slotId)
+    if (items && items.length) {
+      openPieSub(slotId, items)
+      return
+    }
+    showSpeechBubble('当前不可用', 1600)
+  }
+
+  function openPieMenu(event) {
+    if (!pieMenu || !pieSvg) return
+    syncPieTheme()
+    pieLastPoint = { x: Number(event?.clientX || 0), y: Number(event?.clientY || 0) }
+    pieMenu.style.width = `${PIE_BOX}px`
+    pieMenu.style.height = `${PIE_BOX}px`
+    // 贴边钳位：光标落在屏幕边缘时，把**容器中心**拉回窗口内（最多偏离光标 ~R+8），
+    // 否则靠边的扇区会被窗口裁掉、点不到。窗口比菜单还小时直接居中。
+    const half = PIE_MID
+    const centerX = window.innerWidth >= PIE_BOX + 16
+      ? clampNum(pieLastPoint.x, half + 8, window.innerWidth - half - 8)
+      : window.innerWidth / 2
+    const centerY = window.innerHeight >= PIE_BOX + 16
+      ? clampNum(pieLastPoint.y, half + 8, window.innerHeight - half - 8)
+      : window.innerHeight / 2
+    pieMenu.style.left = `${centerX - PIE_MID}px`
+    pieMenu.style.top = `${centerY - PIE_MID}px`
+    pieSvg.setAttribute('viewBox', `0 0 ${PIE_BOX} ${PIE_BOX}`)
+    pieSvg.setAttribute('width', String(PIE_BOX))
+    pieSvg.setAttribute('height', String(PIE_BOX))
+    // 圆心"打开 Mio"直径跟主环联动（用户反馈 44px 太抠搜，点起来费劲）：
+    // 半径 × 0.62 ⇒ 默认 88 时 55px，仍留 34px 环形通道；调小半径也不会顶穿内环。
+    pieMenu.style.setProperty(
+      '--pie-center-size',
+      `${clampNum(Math.round(pieRadius() * 0.62), 46, 66)}px`,
+    )
+    renderMainRing()
+    closePieSub()
+    // 退出胶囊：主环正下方 12px（不占扇区、不落在对穿路径上）
+    if (pieExit) {
+      pieExit.style.top = `${PIE_MID + pieRadius() + 12}px`
+      pieExit.classList.remove('is-arming')
+      delete pieExit.dataset.armed
+    }
+    window.clearTimeout(pieExitHoldTimer)
+    const centerMode = String(petCfg('pet_menu_center') || 'agent')
+    if (pieCenter) {
+      pieCenter.hidden = centerMode === 'none'
+      pieCenter.dataset.action = centerMode === 'none' ? '' : 'agent'
+    }
+    pieSetCenterLabel('Mio')
+    pieMenu.hidden = false
+    pieOpen = true
+    pieHotSlot = ''
+    pieHotSince = 0
+    pieKeyIndex = -1
+    if (pieSvg) pieSvg.querySelectorAll('.pie-sec.is-hot').forEach((el) => el.classList.remove('is-hot'))
+    reportUiOpen()
+    setInteractive(true)
+    markPetActivity()
+  }
+
+  function closePieMenu() {
+    if (!pieOpen) return
+    pieOpen = false
+    if (pieMenu) pieMenu.hidden = true
+    closePieSub()
+    pieHotSlot = ''
+    pieKeyIndex = -1
+    window.clearTimeout(pieExitHoldTimer)
+    reportUiOpen()
+    updateMousePassThrough(true)
+  }
+
+  if (pieSvg) {
+    // hover：进入环带才高亮（80ms 停留才算可点，见下方 click 判定）
+    pieSvg.addEventListener('pointerover', (event) => {
+      const target = event.target instanceof Element ? event.target.closest('.pie-sec') : null
+      if (!target) return
+      updatePieHover(target.dataset.slot || '')
+    })
+    pieSvg.addEventListener('pointerleave', () => updatePieHover(''))
+    pieSvg.addEventListener('click', (event) => {
+      const target = event.target instanceof Element ? event.target.closest('.pie-sec') : null
+      if (!target) return
+      event.stopPropagation()
+      const slotId = target.dataset.slot || ''
+      // 防误触 ①：必须先在同一个扇区里停留 ≥80ms（飞掠不算）
+      if (pieHotSlot !== slotId || performance.now() - pieHotSince < 80) return
+      activatePieSlot(slotId)
+    })
+  }
+
+  if (pieCenter) {
+    pieCenter.addEventListener('click', (event) => {
+      event.stopPropagation()
+      const action = pieCenter.dataset.action || ''
+      closePieMenu()
+      if (action) runCoreMenuAction(action)
+    })
+  }
+
+  // ---- 退出桌宠（单击即退，多路降级）----
+  // ⚠ 2026-11-10 三次修正：原来的实现是"按住 200ms 才生效"，而且读配置写成
+  //   `Number(petCfg('pet_menu_exit_hold_ms')) || 200` —— 即使把配置设成 0 也会被
+  //   `||` 吞回 200。用户单击（按下-抬起 <200ms）⇒ armed 永远不置位 ⇒ 直接 return，
+  //   表现就是"单击退出桌宠按钮无法退出"。
+  //   现在：默认 0 = 单击即退；退出走三条降级路径，任何一条成功即可。
+  let petQuitInFlight = false
+
+  function petExitHoldMs() {
+    const raw = Number(petCfg('pet_menu_exit_hold_ms'))
+    // ⚠ 不能用 `|| 200`：0 是合法值，`||` 会把它吞掉（原始 bug 就出在这）
+    return clampNum(Number.isFinite(raw) ? raw : 0, 0, 1200)
+  }
+
+  async function quitPetProgram(reason) {
+    if (petQuitInFlight) return
+    petQuitInFlight = true
+    closePieMenu()
+    showSpeechBubble('正在退出…', 1500, `pet-quit-${reason}`)
+    // ① Electron 主进程：preload 的 close() → ipcMain 'mio-desktop:close' → app.quit()
+    try {
+      if (typeof window.mioDesktop?.close === 'function') await window.mioDesktop.close()
+    } catch (_) {}
+    // ② 桥（pywebview / 浏览器占位）
+    try {
+      const bridge = await waitForBridge()
+      if (bridge?.close_pet) await bridge.close_pet()
+    } catch (_) {}
+    // ③ 后端兜底：让后端杀掉托管的桌宠进程（Electron 被卡住 / 只关了页面时唯一出路）
+    try {
+      await request('/api/companion/stop', { method: 'POST' })
+    } catch (_) {}
+    // 1.5s 后页面还活着 = 三条路都没生效，必须告诉用户，不能静默失败
+    window.setTimeout(() => {
+      petQuitInFlight = false
+      showSpeechBubble('退出没生效，请在托盘图标右键选「退出」', 4200, 'pet-quit-failed')
+    }, 1500)
+  }
+
+  if (pieExit) {
+    const armExitNow = () => {
+      pieExit.dataset.armed = '1'
+      pieExit.classList.add('is-armed')
+    }
+    const disarmExit = () => {
+      pieExit.classList.remove('is-arming', 'is-armed')
+      delete pieExit.dataset.armed
+      window.clearTimeout(pieExitHoldTimer)
+    }
+    pieExit.addEventListener('pointerdown', (event) => {
+      if (typeof event.button === 'number' && event.button !== 0) return
+      event.stopPropagation()
+      // ⚠ 不要 preventDefault：取消 pointerdown 可能连带吞掉后续 click，
+      //   而 click 正是下面那个兜底路径。防选中交给 CSS user-select。
+      pieExit.classList.add('is-arming')
+      window.clearTimeout(pieExitHoldTimer)
+      const holdMs = petExitHoldMs()
+      if (holdMs <= 0) armExitNow()          // 单击即退：按下就置位
+      else pieExitHoldTimer = window.setTimeout(armExitNow, holdMs)
+    })
+    pieExit.addEventListener('pointerleave', () => {
+      // 只有"需要长按"时才允许滑出取消；单击即退的模式下滑出不该取消（否则手抖就白点）
+      if (petExitHoldMs() > 0) disarmExit()
+    })
+    pieExit.addEventListener('pointercancel', disarmExit)
+    pieExit.addEventListener('pointerup', (event) => {
+      event.stopPropagation()
+      const armed = pieExit.dataset.armed === '1'
+      disarmExit()
+      if (!armed) return
+      quitPetProgram('pie-exit')
+    })
+    // click 兜底：26px 高的胶囊很容易在 pointerup 前先触发 pointerleave（鼠标微动），
+    // 此时 armed 被清掉、pointerup 白跑。click 一定在 pointerup 之后派发，所以这里再兜一次。
+    pieExit.addEventListener('click', (event) => {
+      event.stopPropagation()
+      if (!pieOpen) return                    // pointerup 已经走过退出流程
+      quitPetProgram('pie-exit-click')
+    })
+  }
+
+  // 键盘可达性：方向键按角度选扇区、Enter 触发、Esc 关闭、Tab 在二级环内循环
+  document.addEventListener('keydown', (event) => {
+    if (!pieOpen) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closePieMenu()
+      return
+    }
+    if (pieSubSlot) return   // 二级环里交给浏览器原生焦点（Tab）
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      event.preventDefault()
+      pieKeyIndex = (pieKeyIndex + 1 + PIE_SLOT_COUNT) % PIE_SLOT_COUNT
+      updatePieHover(PIE_SLOTS[pieKeyIndex].id)
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      pieKeyIndex = (pieKeyIndex - 1 + PIE_SLOT_COUNT) % PIE_SLOT_COUNT
+      updatePieHover(PIE_SLOTS[pieKeyIndex].id)
+    } else if (event.key === 'Enter' && pieHotSlot) {
+      event.preventDefault()
+      activatePieSlot(pieHotSlot)
+    }
+  })
+
+  // 旧竖排菜单的按钮状态同步（文案 + 插件项显隐）。两套菜单共用同一份判定：
+  // 径向菜单的二级环文案直接读这里的按钮 textContent，插件项显隐也按同一规则。
+  function syncContextMenuButtons() {
     updateContextMenuLabels()
     // 插件化菜单：只显示"已挂载插件"声明的条目（小智未启用 → chat/截图提问/气泡入口不存在）
     if (window.__mioPluginBus) {
@@ -4889,6 +6346,26 @@
           : false
       })
     }
+  }
+
+  document.addEventListener('contextmenu', (event) => {
+    event.preventDefault()
+    if (clickThroughLocked()) return
+    if (electronRuntime && !pointHitsModel(event.clientX, event.clientY)) return
+    syncContextMenuButtons()
+
+    // ★ 径向菜单分流（2026-11-10）：pet_menu_style=radial 走圆盘、=list 走旧竖排（回滚开关）。
+    //   两套共用 syncContextMenuButtons()，所以文案/插件项显隐永远同源，不会漂移。
+    if (String(petCfg('pet_menu_style') || 'radial') !== 'list') {
+      // 同一点再次右键 = 收起；换了位置则重开（跟随光标）
+      if (pieOpen && Math.hypot(event.clientX - pieLastPoint.x, event.clientY - pieLastPoint.y) < 8) {
+        closePieMenu()
+        return
+      }
+      openPieMenu(event)
+      return
+    }
+
     contextMenu.hidden = false
     contextMenu.style.visibility = 'hidden'
     contextMenu.style.left = '4px'
@@ -4903,6 +6380,8 @@
 
   document.addEventListener('pointerdown', (event) => {
     if (!contextMenu.contains(event.target)) contextMenu.hidden = true
+    // ★ 径向菜单：点菜单外收起（容器 pointer-events:none，所以点空白处 target 是 canvas）
+    if (pieOpen && pieMenu && !pieMenu.contains(event.target)) closePieMenu()
     if (!sizePanel.contains(event.target) && event.target?.dataset?.action !== 'size') sizePanel.hidden = true
     // ★ 不透明度面板同样「点外部/点其它菜单项就收起」
     if (opacityPanel && !opacityPanel.contains(event.target) && event.target?.dataset?.action !== 'opacity') opacityPanel.hidden = true
@@ -5079,7 +6558,20 @@
       updateContextMenuLabels()
       renderAgentBadge()
     }
-    if (action === 'agent') await bridge.open_agent()
+    // ★ 打开 Mio：必须给失败反馈。
+    //   旧实现是裸 `await bridge.open_agent()`，主进程侧一旦抛错（窗口创建失败、
+    //   IPC 通道没注册）Promise 直接 reject 成 unhandledrejection ——
+    //   UI 上就是"点了完全没反应"，用户只能再点几次（2026-11-10 报障体验）。
+    if (action === 'agent') {
+      try {
+        const result = await bridge.open_agent()
+        if (result && result.ok === false) {
+          showSpeechBubble(`Mio 打不开：${result.detail || result.reason || '未知原因'}`, 4200, `mio-open-${Date.now()}`)
+        }
+      } catch (err) {
+        showSpeechBubble(`Mio 打不开：${String((err && err.message) || err)}`, 4200, `mio-open-${Date.now()}`)
+      }
+    }
     if (action === 'close') await bridge.close_pet()
     updateMousePassThrough(true, event)
   })
@@ -5316,7 +6808,9 @@
         const rangeY = Math.max(260, model.height * 1.3)
         const fx = Math.max(cx - rangeX, Math.min(cx + rangeX, x))
         const fy = Math.max(cy - rangeY, Math.min(cy + rangeY, y))
-        model.focus(fx, fy)
+        // 三层视线：喂给交互层（它自己分层限位）；默认关闭时退回库的 focus()（M2 之前的老路径）
+        setTrackCursor(fx, fy)
+        if (!petCfg('pet_track_layers')) focusCursor(fx, fy)
       })
       // 窗口虚拟边界修正完成：用最终坐标系定位并显示模型（启动不跳位）
       window.mioDesktop.onWindowStable(() => {
@@ -5404,6 +6898,109 @@
     proceduralMotion: (hint = 'observe', importance = 0.7) => (
       startProceduralMotion(hint, importance)
     ),
+    // ★ 2D 交互层探针（2026-11-10）：抓取姿态 / 物理量 / 手臂摆角 / 径向菜单几何。
+    //   给真机调试与 tests/e2e_pet_interaction.cjs 用，不参与任何业务判断。
+    interaction: () => ({
+      pose: petPose,
+      shadowActive,
+      rig: Boolean(currentLimbRig()),
+      vx: Number(phys.vx.toFixed(1)),
+      vy: Number(phys.vy.toFixed(1)),
+      ax: Number(phys.ax.toFixed(1)),
+      ay: Number(phys.ay.toFixed(1)),
+      leanX: Number(phys.leanX.toFixed(2)),
+      armL: phys.arm.L.map((item) => Number(item.x.toFixed(4))),
+      armR: phys.arm.R.map((item) => Number(item.x.toFixed(4))),
+      debug: phys.debug || null,
+      grabBias: Number(phys.grabBias.toFixed(3)),
+      cfg: { ...petInteractConfig },
+    }),
+    menu: () => ({
+      open: pieOpen,
+      hot: pieHotSlot,
+      sub: pieSubSlot,
+      // 扇区几何必须恒为 8：测试直接比对这份快照（几何恒定守卫）
+      sectors: Array.from(pieSvg ? pieSvg.querySelectorAll('.pie-sec') : []).map((el) => ({
+        slot: el.dataset.slot || '',
+        d: el.getAttribute('d') || '',
+        disabled: el.classList.contains('is-disabled'),
+      })),
+      subCount: pieSub ? pieSub.querySelectorAll('.pie-sub-item').length : 0,
+    }),
+    openMenu: (x, y) => openPieMenu({ clientX: Number(x) || 0, clientY: Number(y) || 0 }),
+    closeMenu: () => closePieMenu(),
+    activateSlot: (slotId) => activatePieSlot(String(slotId || '')),
+    bounds: () => {
+      const b = model?.getBounds?.()
+      return b ? { x: b.x, y: b.y, width: b.width, height: b.height } : null
+    },
+    // 位置探针（2026-11-10 晚）：模型**真实左上角**（屏幕坐标）vs settings 里的值。
+    // 滚轮缩放的锚点正确性、拖动/轮询互抢导致的"位置闪移"都靠它定位。
+    pos: () => {
+      const box = currentModelBox()
+      return {
+        left: Number(box.left.toFixed(1)),
+        top: Number(box.top.toFixed(1)),
+        w: Number(box.w.toFixed(1)),
+        x: Number((model?.x || 0).toFixed(1)),
+        y: Number((model?.y || 0).toFixed(1)),
+        percent: Number(settings.pet_size_percent || 0),
+        cfgX: Number(settings.position_x || 0),
+        cfgY: Number(settings.position_y || 0),
+        locked: Boolean(localPosLockUntil && Date.now() < localPosLockUntil),
+      }
+    },
+    modelId: () => currentModelId,
+    // 物理探针：直接平移模型（等价于拖动位移），让物理层下一帧采样到速度/加速度。
+    // 给 e2e 验证"加速度驱手臂"这条链路用；非 Electron 分支下也能跑。
+    nudge: (dx, dy) => {
+      if (!model) return false
+      model.x += Number(dx) || 0
+      model.y += Number(dy) || 0
+      updateSpeechBubblePosition(true)
+      updateLockControlAnchor(true)
+      return true
+    },
+    // 参数探针：确认 rig 参数名真的存在、量程真的是 ±30（而不是 ±1）
+    // 库视线聚焦器的内部状态（2026-11-10 四次返工新增）
+    // ⚠ 为什么不能读 `param('ParamAngleX').value` 来验证 focus：
+    //   库的 update 顺序是 `updateFocus() → coreModel.update() → loadParameters()`，
+    //   **loadParameters 会把 focus 的 add 增量冲掉**，帧末读参数只能看到基础值（恒 0）。
+    //   focus 的增量只在 coreModel.update() 那一瞬间生效于渲染 —— 视觉是对的，探针读不到。
+    //   所以要验证"库 focus 是否在驱动"，只能看 focusController 自己的 x/y/targetX/targetY。
+    focus: () => {
+      try {
+        const fc = model?.internalModel?.focusController
+        if (!fc) return { ok: false }
+        return {
+          ok: true,
+          x: Number(fc.x),
+          y: Number(fc.y),
+          tx: Number(fc.targetX),
+          ty: Number(fc.targetY),
+        }
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err) }
+      }
+    },
+    param: (id) => {
+      try {
+        const core = model?.internalModel?.coreModel
+        if (!core) return { id, exists: false }
+        const index = core.getParameterIndex?.(String(id))
+        if (typeof index !== 'number' || index < 0) return { id, exists: false }
+        return {
+          id,
+          exists: true,
+          index,
+          min: Number(core.getParameterMinimumValue?.(index)),
+          max: Number(core.getParameterMaximumValue?.(index)),
+          value: Number(core.getParameterValueById?.(String(id))),
+        }
+      } catch (err) {
+        return { id, error: String((err && err.message) || err) }
+      }
+    },
     resetVisualDiagnostics: () => {
       visualFrameTimes = []
       visualFpsSamples = []

@@ -1133,3 +1133,254 @@ body,
   cursor: ew-resize;
   user-select: none;
 }
+
+/* ============================================================================
+   2D 交互层（2026-11-10）
+   方案：docs/桌宠交互层-2D动作与径向菜单-优化方案.md
+   · 抓取姿态：JS 写 #pet-root[data-pet-pose]（idle/grabbed/drag/released），CSS 只负责表现
+   · 贴地剪影：主 canvas 的 1/4 快照 → brightness(0)+blur 变成投影，只在抓取态显形
+   · 径向菜单：几何恒定 8 扇区；配色全部抄气泡的 --bubble-* 变量（零耦合主题同步）
+   ============================================================================ */
+
+/* ---- 抓取光标反馈（状态由 JS 写 dataset，这里只给光标语义）---- */
+#pet-root[data-pet-pose='grabbed'],
+#pet-root[data-pet-pose='drag'] {
+  cursor: grabbing;
+}
+
+/* ---- 贴地剪影层 ----
+   位置在 canvas 之前（DOM 顺序），所以天然画在模型下面 = "身后的投影"。
+   平时 hidden（零采样、零渲染）；抓取态由 JS 摘掉 hidden 并淡入。 */
+.pet-shadow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.pet-shadow[hidden] {
+  display: none;
+}
+
+.pet-shadow canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  filter: brightness(0) blur(6px);
+  transform: translate(10px, 8px) scale(1.1);
+  transform-origin: 50% 50%;
+}
+
+#pet-root[data-pet-pose='grabbed'] .pet-shadow,
+#pet-root[data-pet-pose='drag'] .pet-shadow {
+  opacity: 0.28;
+}
+
+/* ---- 径向菜单 ---- */
+.pie-menu {
+  position: absolute;
+  z-index: 24;
+  /* 容器本身不吃事件：只有扇区/圆心/胶囊/二级项可点，
+     这样"点菜单外"能正确落到 document 的收起逻辑上。 */
+  pointer-events: none;
+  --pie-bg: var(--bubble-bg, rgb(249 251 252 / 97%));
+  --pie-border: var(--bubble-border, rgb(105 132 140 / 28%));
+  --pie-ink: var(--bubble-ink, #283b42);
+  --pie-accent: var(--bubble-accent, #4f6bed);
+  --pie-shadow-color: rgb(24 43 50 / 22%);
+  /* 圆心"打开 Mio"按钮直径：由 openPieMenu() 按主环半径联动写入（默认 54px）。
+     写死会在用户把 pet_menu_radius 调小时顶穿内环。 */
+  --pie-center-size: 54px;
+}
+
+.pie-menu[hidden] {
+  display: none;
+}
+
+.pie-svg {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  filter: drop-shadow(0 5px 14px var(--pie-shadow-color));
+}
+
+.pie-sec {
+  fill: color-mix(in srgb, var(--pie-bg) 92%, transparent);
+  stroke: var(--pie-border);
+  stroke-width: 0.8;
+  stroke-linejoin: round;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: fill 90ms ease, stroke 90ms ease;
+}
+
+.pie-sec.is-hot {
+  fill: color-mix(in srgb, var(--pie-accent) 18%, var(--pie-bg));
+  stroke: var(--pie-accent);
+  stroke-width: 1.2;
+}
+
+/* 禁用态：保留角度与位置，只降饱和 —— 绝不收缩角度、绝不留洞 */
+.pie-sec.is-disabled {
+  fill: color-mix(in srgb, var(--pie-ink) 8%, transparent);
+  stroke: color-mix(in srgb, var(--pie-border) 45%, transparent);
+  cursor: not-allowed;
+}
+
+.pie-icon {
+  fill: none;
+  stroke: var(--pie-ink);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+  opacity: 0.88;
+}
+
+.pie-sec.is-disabled + .pie-icon,
+.pie-icon.is-disabled {
+  opacity: 0.35;
+}
+
+/* 圆心：44px，光标落地即圆心（Fitts 最大目标）= 打开 Mio */
+/* 圆心：直径走 --pie-center-size（openPieMenu 按半径联动），光标落地即圆心（Fitts 最大目标） */
+.pie-center {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--pie-center-size);
+  height: var(--pie-center-size);
+  /* 用 calc 居中而不是固定负 margin，尺寸一变就自动跟上 */
+  margin: calc(var(--pie-center-size) / -2) 0 0 calc(var(--pie-center-size) / -2);
+  display: grid;
+  place-items: center;
+  padding: 0 4px;
+  color: var(--pie-ink);
+  background: color-mix(in srgb, var(--pie-bg) 96%, transparent);
+  border: 1px solid var(--pie-border);
+  border-radius: 50%;
+  box-shadow: 0 4px 12px var(--pie-shadow-color);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.15;
+  text-align: center;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: background 90ms ease, border-color 90ms ease, transform 90ms ease;
+}
+
+.pie-center:hover {
+  transform: scale(1.06);
+  border-color: var(--pie-accent);
+}
+
+.pie-center[hidden] {
+  display: none;
+}
+
+.pie-center:hover,
+.pie-center:focus-visible {
+  background: color-mix(in srgb, var(--pie-accent) 16%, var(--pie-bg));
+  border-color: var(--pie-accent);
+  outline: none;
+}
+
+/* 环外退出胶囊：不占扇区、不落在任何对穿路径上；200ms 保持才生效（JS 判定） */
+.pie-exit {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  place-items: center;
+  min-width: 72px;
+  height: 26px;
+  padding: 0 11px;
+  /* 低饱和冷色，**不跟 accent 走**（与功能项视觉分层） */
+  color: color-mix(in srgb, #2f3a44 82%, var(--pie-ink));
+  background: color-mix(in srgb, #5f6f7d 16%, var(--pie-bg));
+  border: 1px solid color-mix(in srgb, #5f6f7d 34%, transparent);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 90ms ease, color 90ms ease, border-color 90ms ease;
+}
+
+.pie-exit.is-arming,
+.pie-exit.is-armed {
+  color: #fff;
+  background: color-mix(in srgb, #8a4550 78%, transparent);
+  border-color: color-mix(in srgb, #8a4550 90%, transparent);
+}
+
+/* ---- 二级环：唯一允许动态几何的地方 ---- */
+.pie-sub {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.pie-sub[hidden] {
+  display: none;
+}
+
+.pie-sub-item {
+  position: absolute;
+  width: 38px;
+  height: 38px;
+  margin: -19px 0 0 -19px;
+  display: grid;
+  place-items: center;
+  padding: 0 2px;
+  color: var(--pie-ink);
+  background: color-mix(in srgb, var(--pie-bg) 96%, transparent);
+  border: 1px solid var(--pie-border);
+  border-radius: 50%;
+  box-shadow: 0 4px 12px var(--pie-shadow-color);
+  font: inherit;
+  font-size: 9px;
+  line-height: 1.1;
+  text-align: center;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: background 90ms ease, border-color 90ms ease, transform 90ms ease;
+}
+
+.pie-sub-item:hover,
+.pie-sub-item:focus-visible {
+  background: color-mix(in srgb, var(--pie-accent) 18%, var(--pie-bg));
+  border-color: var(--pie-accent);
+  transform: scale(1.04);
+  outline: none;
+}
+
+.pie-sub-item.is-off {
+  opacity: 0.68;
+}
+
+.pie-sub-caption {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  margin-top: 3px;
+  transform: translateX(-50%);
+  max-width: 96px;
+  color: var(--pie-ink);
+  font-size: 10px;
+  white-space: nowrap;
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+/* 二级环展开时，主环对应的槽保持高亮，其余压暗，形成"聚焦"感 */
+.pie-menu.is-sub .pie-sec:not(.is-hot) {
+  opacity: 0.48;
+}

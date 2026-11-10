@@ -4,10 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Mio Live2D 桌宠</title>
-    <link rel="stylesheet" href="./live2d-pet.css?v=20261026-chipsize" />
+    <link rel="stylesheet" href="./live2d-pet.css?v=20261110-interact6" />
   </head>
   <body>
     <main id="pet-root" aria-label="Mio Live2D 桌宠">
+      <!-- ★ 2D 交互层（2026-11-10）：贴地剪影层。
+           只在 dataset.petPose ∈ {grabbed, drag} 时显形（CSS 控制），平时 hidden 且零采样开销。
+           内容是主 canvas 的 1/4 分辨率快照，靠 CSS filter: brightness(0)+blur 变成暗色投影。 -->
+      <div id="pet-shadow" class="pet-shadow" aria-hidden="true" hidden>
+        <canvas id="pet-shadow-canvas"></canvas>
+      </div>
       <canvas id="live2d-canvas"></canvas>
       <div id="loading" class="loading-state"><span></span><b>正在唤醒 Mio</b></div>
       <div id="error" class="error-state" hidden>
@@ -51,6 +57,17 @@
         <hr />
         <button type="button" data-action="close">关闭桌宠</button>
       </nav>
+      <!-- ★ 径向菜单（2026-11-10，方案 §3.7）：几何恒定 8 扇区 + 圆心「打开 Mio」+ 环外退出胶囊。
+           与 nav#context-menu 是**两套并存**的呈现：pet_menu_style=radial 走这里、=list 走上面那套（回滚开关）。
+           扇区内容与行为全部复用 nav#context-menu 的按钮（runCoreMenuAction 派发 click），不复制任何业务逻辑。 -->
+      <nav id="pie-menu" class="pie-menu" hidden aria-label="桌宠菜单">
+        <svg id="pie-svg" class="pie-svg" aria-hidden="true"></svg>
+        <button id="pie-center" class="pie-center" type="button" title="打开 Mio">
+          <span id="pie-center-label">Mio</span>
+        </button>
+        <div id="pie-sub" class="pie-sub" hidden></div>
+        <button id="pie-exit" class="pie-exit" type="button" title="单击退出桌宠">退出桌宠</button>
+      </nav>
       <section id="size-panel" class="size-panel" hidden>
         <header id="size-panel-header"><strong>桌宠大小</strong><output id="size-value">150%</output></header>
         <input id="size-slider" type="range" min="80" max="240" step="1" value="150" aria-label="桌宠大小" />
@@ -81,6 +98,6 @@
            xiaozhi/xiaozhi-chat.{html,js}（小智快速对话浮窗）。
          它们依赖的 /api/xiaozhi/* 后端路由已随插件阉割，保留只会持续 WS 重连失败。
          将来若要做 DSH 语音，应走**新的 DSH 插件通路**，不要复活这套小智实现。 -->
-    <script src="./live2d-pet.js?v=20261027-lipsync2"></script>
+    <script src="./live2d-pet.js?v=20261110-interact6"></script>
   </body>
 </html>

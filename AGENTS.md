@@ -40,6 +40,7 @@ DSH 专用 Live2D 桌宠：桌宠本体只认统一状态总线上的 12 态 pha
 | 改这块 | 先读 |
 |---|---|
 | 桌宠渲染端 `live2d-pet.js` / `live2d-pet.css` | `SRC-MAP-源码地图.md` §2、§6（手改压缩产物必知：block patch 跳过） |
+| **抓取/手臂物理/剪影/滚轮缩放/径向菜单** | ★ **`docs/桌宠交互层-2D动作与径向菜单-优化方案.md`**（§10 实施记录写了 4 个只有真跑才会发现的坑：Idle 动作锁死四肢层 / WebGL readback 空白 / 帧级抖动伪造加速度 / 轮询弹回滚轮尺寸）+ `tests/e2e_pet_interaction.cjs` |
 | 横条 `#pet-strip` / `__mioPetStrip` | `docs/M7-7.6-横条通道契约.md` + `SRC-MAP` §2.1 |
 | **插件市场 / 热插拔 / 上架下架** | ★ **`docs/插件市场-契约.md`**（清单格式 + `/api/plugin/market/*` + loader 加载协议 + 事件名；前端/后端/渲染端三方实现的**唯一出处**） |
 | 插件 `packages/dsh-live2d-mao/lib/**` | `docs/M7-协议测绘-源码级.md`（事件→phase 映射）+ `docs/DSH专用化阉割计划.md` |
@@ -77,6 +78,7 @@ cd C:\Users\xiao1\Mao-dsh-pet
 # 1. 前端守卫
 cd 澪Agent应用; npm run guard
 node tests\e2e_stream_pet.cjs
+node tests\e2e_pet_interaction.cjs   # 改了 live2d-pet.js 的交互层（抓取/物理/剪影/径向菜单）必跑
 
 # 2. 插件（含架构红线守卫）
 cd ..\packages/dsh-live2d-mao; npm run test:fast; npm run test:e2e
