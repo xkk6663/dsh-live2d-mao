@@ -10,6 +10,9 @@
  *   ② connection 委托    —— 宿主栅栏可用则委托（它里面还有一层浏览器鉴权 401），
  *                           返回码照用；**它抛异常则按拒绝处理**（旧实现在这条路径上
  *                           静默放行，且连 warn 都没有 —— #136 的第二条路径）。
+ *                           ⚠ DSH 0.3：Connection 移除了 `requestRejection`，改用
+ *                           `admit(request) → {peer} | {rejection}`。本模块两条通道都认
+ *                           （见 `createRejectionGate` 第 ② 层）。
  *   ③ writeRejection     —— 写请求（POST/PUT/PATCH/DELETE）必须来自**本机回环**。
  *                           理由：任意持有 DSH Web 会话的人都能改配置，等于决定
  *                           "把凭据发往哪里"，必须与"坐在这台机器前"绑定。
@@ -134,6 +137,18 @@ export function writeRejection(req, adminAuthorities = []) {
 }
 
 /**
+ * 取宿主 connection 服务：取不到 / 自身抛 → null（绝不让取服务把请求拖挂）。
+ * @param {Function} getConn
+ */
+function safeConn(getConn) {  try {
+    const conn = typeof getConn === 'function' ? getConn() : null
+    return conn && typeof conn === 'object' ? conn : null
+  } catch (err) {
+    return null
+  }
+}
+
+/**
  * 三层裁决器工厂：把三层合成一个 `rejected(req, res)`。
  *
  * @param {object} opts
@@ -150,10 +165,19 @@ export function createRejectionGate(opts = {}) {
   const adminAuthorities = parseAuthorities(env.DSHW_ADMIN_HOSTS || env.MAO_PET_ADMIN_HOSTS)
 
   // 宿主栅栏不可用 → **在插件加载时**就打一条醒目 warn（不是等第一次请求才打）
-  if (!getConn()) {
-    warn('[dsh-live2d-mao] 宿主信任栅栏不可用（connection.requestRejection 缺失）：已启用插件自带的'
-      + ' 回环/同源校验，所有路由（含写接口）仍受它保护；若本机 dsh 部署在非回环地址'
+  const bootConn = safeConn(getConn)
+  if (!bootConn) {
+    warn('[dsh-live2d-mao] 宿主信任栅栏不可用（connection.requestRejection / admit 均缺失）：'
+      + '已启用插件自带的回环/同源校验，所有路由（含写接口）仍受它保护；若本机 dsh 部署在非回环地址'
       + '（反代/局域网），请用环境变量 MAO_PET_TRUSTED_HOSTS 声明允许的 Host（逗号分隔，可带端口）。')
+  } else if (typeof bootConn.requestRejection !== 'function' && typeof bootConn.admit === 'function') {
+    // 0.3：Connection 用 admit() 取代了 requestRejection()
+    // （`docs/upgrade-guide/v0.2.2-rc.2/connection-page-peer`）。
+    // admit 在插件 fork 里不可调用（要额外注入 connection.authentication），
+    // 但 WebRoute.auth 缺省 required —— 未认证请求进不到 handler，防线仍在。
+    warn('[dsh-live2d-mao] DSH 0.3 栅栏：宿主已改用 connection.admit()，插件侧不代调'
+      + '（需额外注入 connection.authentication）；路由鉴权由宿主 WebRoute.auth 承担，'
+      + '插件保留回环/同源自校验。')
   }
 
   // 每条警告只打一次，避免被刷爆
@@ -172,10 +196,13 @@ export function createRejectionGate(opts = {}) {
       return true
     }
 
-    const conn = getConn()
+    const conn = safeConn(getConn)
+    // 只有 `requestRejection` 才算"能把非回环 Host 交给宿主判" —— 0.3 的 admit
+    // 通道插件调不通（原因见下方第 ② 层），此时自校验必须完整承担。
+    const canDelegate = Boolean(conn && typeof conn.requestRejection === 'function')
 
     // ① 先算栅栏可用性，再自校验：非回环 Host 在"栅栏可用"时交给栅栏判
-    const self = selfRejection(req, { trustedAuthorities, fenceAvailable: Boolean(conn) })
+    const self = selfRejection(req, { trustedAuthorities, fenceAvailable: canDelegate })
     if (self !== null) return deny(self)
 
     // ③ 写请求必须来自本机
@@ -193,7 +220,16 @@ export function createRejectionGate(opts = {}) {
     }
 
     // ② 委托宿主栅栏（它知道 dsh 自己的 --trusted-host 与浏览器鉴权）
+    //    ⚠ DSH 0.3：`requestRejection` 已从 Connection 移除，替代品 `admit()` 在
+    //    **插件 fork 里调不通** —— 它内部要读 `connection.authentication`，而 Cordis
+    //    的服务代理要求调用方 ctx 显式注入该子服务，否则直接抛
+    //    "cannot get property "connection.authentication" without inject"（已实测）。
+    //    为它加注入又会把 `apply()` 拖到该服务就绪之后（0.2 老宿主没有它 → 永不 apply），
+    //    代价远大于收益。0.3 的正解是：**路由鉴权交给宿主**（`WebRoute.auth` 缺省
+    //    即 required，未认证请求在进入 handler 之前就被 401），插件这层只保留
+    //    ① 回环/同源自校验 + ③ 写请求只认本机 —— 两者不依赖任何宿主服务。
     if (!conn) return false // 已通过自校验；加载时已 warn
+    if (typeof conn.requestRejection !== 'function') return false
     let code
     try {
       code = conn.requestRejection(req)
@@ -215,7 +251,11 @@ export function createRejectionGate(opts = {}) {
     adminAuthorities,
     /** 诊断用（只读）。 */
     snapshot() {
-      return { trustedAuthorities, adminAuthorities, lastDeniedHost, warned: { ...warned } }
+      const conn = safeConn(getConn)
+      const mode = !conn ? 'self-only'
+        : (typeof conn.requestRejection === 'function' ? 'requestRejection'
+          : (typeof conn.admit === 'function' ? 'host-auth' : 'self-only'))
+      return { trustedAuthorities, adminAuthorities, lastDeniedHost, mode, warned: { ...warned } }
     },
   }
 }

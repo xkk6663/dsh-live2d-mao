@@ -30,13 +30,27 @@ router = APIRouter(prefix="/api/plugin/dsh", tags=["plugin:dsh"])
 
 
 class IngestPayload(BaseModel):
-    """插件推送的 phase 事件（``packages/dsh-live2d-mao`` → 桌宠总线）。
+    """插件推送的事件信封（``packages/dsh-live2d-mao`` → 桌宠总线）。
 
-    字段全部可选（除 ``phase``），缺省走 ``ingest`` 里的默认身份，
-    这样插件可以只发 `{"phase":"thinking"}` 这种最小体。
+    ``kind`` 区分四条通道（与 ``lib/push/transports/http.js`` 的 ``buildBody`` 一一对应）：
+
+      ============== ============================================== ==================
+      kind           body 形状                                      总线末端
+      ============== ============================================== ==================
+      ``phase``      ``{phase, state?, seq?, force?}``              ``emit``
+      ``stream``     ``{payload:{texts|final_text, ...}}``          ``stream``
+      ``bubble``     ``{text, duration_ms}``                         ``announce``
+      ``heartbeat``  ``{}``（只报"我还活着"）                        ``heartbeat``
+      ============== ============================================== ==================
+
+    ★ 2026-12-14（内核 0.3 适配）：``phase`` 从"必填"改成"仅 kind=phase 必填"。
+    旧模型把它写成必填，于是插件的心跳/气泡/流式信封（本来就不带 phase）全被
+    FastAPI 以 **422** 拒掉——插件侧只看到"后端暂不可达"退避日志，症状是
+    气泡不出字、心跳长期失败（总线 30s 判 offline）。
     """
 
-    phase: str = Field(..., description="总线 12 态词汇之一")
+    kind: str = Field("phase", description="phase / stream / bubble / heartbeat")
+    phase: str = Field("", description="kind=phase 时必填；总线 12 态词汇之一")
     # ⚠ 缺省身份是**总线 agent_id `dsh`**（v1.0.0 合并身份后与日志边车共用），
     #   不是插件名 `dsh-live2d-mao`；插件名只用于 npm 包名 / cordis id / 路由前缀 / 日志 tag。
     #   见 dsh_adapter._plugin_owns_bus()：它按 `dsh` 取总线状态来判断"插件在线、边车让位"。
@@ -45,6 +59,10 @@ class IngestPayload(BaseModel):
     accent: str = Field("", description="身份色，缺省 #4F6BED")
     state: dict[str, Any] = Field(default_factory=dict, description="短字段上下文")
     force: bool = Field(False, description="绕过 300ms 同 phase 节流（phase 变化时建议 true）")
+    # ── kind=stream / bubble 专用（与 StripPayload 分开建模的理由相同：语义不同）──
+    payload: dict[str, Any] = Field(default_factory=dict, description="kind=stream 的透传载荷")
+    text: str = Field("", description="kind=bubble 必填")
+    duration_ms: int = Field(0, description="kind=bubble 的存活时长，0=由主体决定")
 
 # 本插件对外声明的能力与状态语义（前端面板据此渲染，无需硬编码）
 PHASE_META: dict[str, dict[str, str]] = {
@@ -206,25 +224,71 @@ async def plugin_update_check() -> dict[str, Any]:
 
 @router.post("/ingest")
 async def plugin_ingest(payload: IngestPayload) -> dict[str, Any]:
-    """插件（``packages/dsh-live2d-mao``）把 phase 推进桌宠总线——本插件包**唯一的写入口**。
+    """插件（``packages/dsh-live2d-mao``）的**统一写入口**——按 ``kind`` 分派到总线。
 
     链路::
 
         DSH 宿主进程内的 mao-pet 插件
           └─ POST /api/plugin/dsh/ingest        ← 本端点（回环受限，见下）
-                └─ ingest.ingest()              ← 身份注册 + state 白名单收敛
-                      └─ agent_bus_service.emit ← 节流/抢焦点/WS 广播都在这里
-                            └─ WS agent_phase → 桌宠切动画
+                ├─ kind=phase     → ingest.ingest     → agent_bus_service.emit      → WS agent_phase
+                ├─ kind=bubble    → ingest.push_bubble → agent_bus_service.announce → WS agent_bubble
+                ├─ kind=stream    → ingest.push_stream → agent_bus_service.stream   → WS agent_stream
+                └─ kind=heartbeat → ingest.push_heartbeat → heartbeat（不改动画）
 
     **安全**：不在此处写栅栏——后端已装 ``LocalControlMiddleware``
     （``app/local_security.py``，挂载于 ``main.py``），全站强制"回环 Host + 同源 Origin +
     拒 ``Sec-Fetch-Site: cross-site``"，因此本写端点**自动**只接受本机来源。
     重复实现会让两处口径漂移，故有意留空。
 
-    返回 400 表示 phase 不在总线词汇内（比让 ``emit`` 抛 ValueError 变成 500 更清楚）；
-    422 由 FastAPI 对缺 ``phase`` 的请求体自动给出。
+    返回：
+      - **400**：``kind`` 未知，或 ``phase`` 不在总线词汇内（比让 ``emit`` 抛 ValueError 变 500 更清楚）
+      - **422**：``kind=phase`` 但缺 ``phase``（契约校验；与后端 e2e 测试的口径一致）
     """
+    kind = (payload.kind or "phase").strip().lower()
+    if kind not in {"phase", "stream", "bubble", "heartbeat"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"未知 kind: {kind!r}（可用：phase, stream, bubble, heartbeat）",
+        )
+
     try:
+        if kind == "bubble":
+            return await asyncio.to_thread(
+                ingest.push_bubble,
+                text=payload.text,
+                duration_ms=payload.duration_ms,
+                agent_id=payload.agent_id,
+                name=payload.name,
+                accent=payload.accent,
+            )
+        if kind == "stream":
+            return await asyncio.to_thread(
+                ingest.push_stream,
+                payload=payload.payload,
+                agent_id=payload.agent_id,
+                name=payload.name,
+                accent=payload.accent,
+            )
+        if kind == "heartbeat":
+            return await asyncio.to_thread(
+                ingest.push_heartbeat,
+                agent_id=payload.agent_id,
+                name=payload.name,
+                accent=payload.accent,
+            )
+
+        # kind == "phase"
+        if not (payload.phase or "").strip():
+            # 走与 FastAPI 校验一致的 422，保持"缺 phase 就是 422"的既有契约
+            raise HTTPException(
+                status_code=422,
+                detail=[{
+                    "type": "missing",
+                    "loc": ["body", "phase"],
+                    "msg": "Field required",
+                    "input": payload.model_dump(),
+                }],
+            )
         return await asyncio.to_thread(
             ingest.ingest,
             phase=payload.phase,

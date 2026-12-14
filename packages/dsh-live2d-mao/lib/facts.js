@@ -43,6 +43,9 @@ export function emptyFacts() {
     last_message_text_only: false,
     // ★ 最近一条 assistant 纯文本（供多会话气泡栈投递"最近一句话"，截断防超长）
     last_message_text: '',
+    // tool/call 的 callId → 工具名（DSH 0.3 的 tool/result **不带工具名**，
+    // 只有 `message.toolCallId`，必须回查这次调用才能知道"哪个工具跑完了"）
+    tool_names: {},
     // 会话
     session_id: '',
   }
@@ -78,6 +81,34 @@ const ASK_TOOLS = new Set(['ask_user_question'])
 function payloadOf(event) {
   const data = event && event.data
   return data && typeof data === 'object' ? data : {}
+}
+
+/**
+ * 取"消息体"——DSH 0.3 起，`assistant/message` 与 `tool/result` 的 `data`
+ * 都是**信封**：`{ turn, step, message: AssistantMessage|ToolResultMessage, ... }`，
+ * 正文/工具结果在 `data.message` 里（`docs/persistence-catalog.zh.md`
+ * 的 `assistant/message` / `tool/result` 段，源码 `packages/core/session/src/types.ts`）。
+ *
+ * 0.2 及更早的日志把 `content` 直接挂在 `data` 上，故这里**两种形状都收**：
+ * 有 `message` 且它像一条消息就用它，否则原样返回 `data`。
+ *
+ * @param {object} payload `event.data`
+ * @returns {object|null}
+ */
+export function messageOf(payload) {
+  if (!payload || typeof payload !== 'object') return null
+  const m = payload.message
+  if (m && typeof m === 'object') {
+    if (Array.isArray(m.content) || Array.isArray(m.blocks) || typeof m.role === 'string') return m
+  }
+  return payload
+}
+
+/** 从失败事实里抽一行可展示的原因（`LlmFailure` / `{name,code,reason}` / 字符串三种形状）。 */
+function errorTextOf(err) {
+  if (typeof err === 'string') return err
+  if (!err || typeof err !== 'object') return ''
+  return String(err.reason || err.message || err.name || err.code || '')
 }
 
 /** turn/end 的 reason 既可能是字符串也可能是 `{kind}` 对象 —— 两种都归一。 */
@@ -144,7 +175,11 @@ export function foldEvent(facts, event, session) {
       facts.retrying = false
       if (facts.turn_end_reason === 'error') {
         facts.errored = true
-        facts.last_error = clampError(payload.error || payload.message || '')
+        // 0.3：`reason` 是 `{ kind:'error', error: LlmFailure }` —— 原因在 reason.error.message；
+        // 0.2 的字符串 reason + data.error 也照旧收。
+        facts.last_error = clampError(
+          errorTextOf(payload.reason && payload.reason.error) || errorTextOf(payload.error) || '',
+        )
       }
       break
     }
@@ -164,6 +199,10 @@ export function foldEvent(facts, event, session) {
       facts.tool_calls = (Number(facts.tool_calls) || 0) + 1
       facts.active_tools = (Number(facts.active_tools) || 0) + 1
       if (name) facts.last_tool = name
+      // 记下 callId → 工具名：0.3 的 tool/result 不再带名字（只有 toolCallId），
+      // 不回查就只能显示"某个工具跑完了"。
+      const callId = String(payload.callId || payload.toolCallId || payload.id || '')
+      if (callId && name) rememberToolName(facts, callId, name)
       if (name && PLAN_TOOLS.has(name)) facts.plan_intent = true
       if (name && ASK_TOOLS.has(name)) facts.awaiting_user = true
       if (payload.goalOperation || payload.operation) {
@@ -177,17 +216,28 @@ export function foldEvent(facts, event, session) {
       // 工具返回 → 该工具不再 active；工具失败也不直接进 error
       // （DSH 里工具失败常常是同轮内可自愈的，进 error 会让桌宠频繁闪红）
       facts.active_tools = Math.max(0, (Number(facts.active_tools) || 0) - 1)
-      const name = clampStr(payload.name || payload.toolName || '', 60)
+      const msg = messageOf(payload) || {}
+      const callId = String(msg.toolCallId || payload.toolCallId || payload.callId || payload.id || '')
+      let name = clampStr(payload.name || payload.toolName || '', 60)
+      // 0.3：`tool/result.data.message` 只带 `toolCallId`，名字要回查 tool/call
+      if (!name && callId && facts.tool_names && facts.tool_names[callId]) {
+        name = clampStr(facts.tool_names[callId], 60)
+      }
       if (name) facts.last_tool = name
+      if (callId && facts.tool_names) delete facts.tool_names[callId]
       if (name && ASK_TOOLS.has(name)) facts.awaiting_user = false
       // ★ 注意：`plan_intent` **不在工具返回时清除**。
       // 规划意图表达的是"这一轮正在梳理要做什么"（turn-scoped），不是"这个工具还在跑"
       // （call-scoped）。若在 todo_write 返回时就清掉，planning 态只会闪现一瞬，
       // 桌宠看到的是"规划了一下立刻变回思考"——这正是本用例抓到的 bug。
       // 清它的正确时机只有两处：新 step 开始（重新进入推理）、轮次结束。
-      if (payload.failed || payload.isError || payload.error) {
+      // 0.3 失败判据在 `message.isError`，原因在 `data.error.{reason,code}`；
+      // 旧形状的 failed/isError/error 一并兼容。
+      const failed = msg.isError === true || payload.isError === true
+        || payload.failed === true || Boolean(payload.error)
+      if (failed) {
         facts.errored = true
-        facts.last_error = clampError(payload.error || payload.message || '')
+        facts.last_error = clampError(errorTextOf(payload.error) || '')
       }
       break
     }
@@ -196,11 +246,13 @@ export function foldEvent(facts, event, session) {
       // ★ 判据是"纯文字"而不是"has_text"：实测真实日志 335/377 条
       // assistant/message 同时含 tool-call 块，用 has_text 会长期误报 streaming
       // （移植 `dsh_adapter.py:461-465`）。
-      facts.last_message_text_only = isTextOnlyMessage(payload)
+      // 0.3：正文在 `data.message.content`，messageOf 负责取出（旧形状原样返回 data）。
+      const msg = messageOf(payload)
+      facts.last_message_text_only = isTextOnlyMessage(msg)
       // ★ 保存最近一条纯文本（供气泡栈/审批/提问展示"最近一句话"），
       //   截断 400 字（与 bubble-stack 的 400 上限一致，防超长外泄）。
       facts.last_message_text = facts.last_message_text_only
-        ? clampStr(extractText(payload), 400)
+        ? clampStr(extractText(msg), 400)
         : ''
       facts.retrying = false
       break
@@ -246,15 +298,17 @@ export function foldEvent(facts, event, session) {
 /**
  * 从 assistant/message payload 里提取纯文本（拼接所有 text 块）。
  *
- * 容错三种真实形状（与 isTextOnlyMessage 一致）：`content:[{type:'text'}]`、
- * `blocks:[{type:'text'}]`、以及只有 `text` 字符串的退化形状。
+ * 容错四种真实形状：0.3 的 `{message:{content:[{type:'text'}]}}`、
+ * 旧形状 `content:[{type:'text'}]`、`blocks:[{type:'text'}]`、
+ * 以及只有 `text` 字符串的退化形状。
  */
 export function extractText(payload) {
-  if (!payload || typeof payload !== 'object') return ''
-  const blocks = Array.isArray(payload.content)
-    ? payload.content
-    : Array.isArray(payload.blocks)
-      ? payload.blocks
+  const message = messageOf(payload)
+  if (!message || typeof message !== 'object') return ''
+  const blocks = Array.isArray(message.content)
+    ? message.content
+    : Array.isArray(message.blocks)
+      ? message.blocks
       : null
   if (blocks) {
     const parts = []
@@ -266,21 +320,21 @@ export function extractText(payload) {
     }
     return parts.join('')
   }
-  return typeof payload.text === 'string' ? payload.text : ''
+  return typeof message.text === 'string' ? message.text : ''
 }
 
 /**
  * 一条 assistant/message 是否"纯文字"（没有任何 tool-call 块）。
  *
- * 容错三种真实形状：`content:[{type:'text'|'tool-call'}]`、`blocks:[...]`、
- * 以及只有 `text` 字符串的退化形状。
+ * 0.3 起正文在 `data.message`，本函数先经 `messageOf` 归一；旧形状照旧支持。
  */
 export function isTextOnlyMessage(payload) {
-  if (!payload || typeof payload !== 'object') return false
-  const blocks = Array.isArray(payload.content)
-    ? payload.content
-    : Array.isArray(payload.blocks)
-      ? payload.blocks
+  const message = messageOf(payload)
+  if (!message || typeof message !== 'object') return false
+  const blocks = Array.isArray(message.content)
+    ? message.content
+    : Array.isArray(message.blocks)
+      ? message.blocks
       : null
   if (blocks) {
     const hasToolCall = blocks.some((b) => b && typeof b === 'object'
@@ -291,7 +345,18 @@ export function isTextOnlyMessage(payload) {
     return hasText
   }
   // 退化形状：没有块结构时，有非空 text 就当纯文字
-  return typeof payload.text === 'string' && payload.text.trim().length > 0
+  return typeof message.text === 'string' && message.text.trim().length > 0
+}
+
+/** 记一次 callId → 工具名；上限 64，超了按插入序丢最旧（防长跑会话无限增长）。 */
+function rememberToolName(facts, callId, name) {
+  if (!facts.tool_names || typeof facts.tool_names !== 'object') facts.tool_names = {}
+  facts.tool_names[callId] = name
+  const keys = Object.keys(facts.tool_names)
+  while (keys.length > 64) {
+    const oldest = keys.shift()
+    delete facts.tool_names[oldest]
+  }
 }
 
 /**

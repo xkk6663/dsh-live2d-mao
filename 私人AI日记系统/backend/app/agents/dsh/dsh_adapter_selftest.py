@@ -1112,6 +1112,34 @@ def test_plugin_api() -> None:
             _r_bad = _client.post("/api/plugin/dsh/ingest", json={"phase": "not-a-phase"})
             check_eq("ingest：非法 phase 返回 400", _r_bad.status_code, 400)
 
+            # ★ 2026-12-14（内核 0.3 适配）：插件信封不止 phase 一种。
+            #   插件的 heartbeat / bubble / stream 三种 kind **不带 phase**，
+            #   旧模型把 phase 写成必填 → 这三类全被 422 拒掉（气泡不出字、
+            #   心跳失败导致总线 30s 后判 offline）。这里逐个锁死，防回归。
+            _r_hb = _client.post("/api/plugin/dsh/ingest",
+                                 json={"kind": "heartbeat", "agent_id": "dsh"})
+            check_eq("ingest：kind=heartbeat 可写（插件心跳）", _r_hb.status_code, 200)
+            check_eq("ingest：heartbeat 响应 kind", _r_hb.json().get("kind"), "heartbeat")
+
+            _r_bub = _client.post("/api/plugin/dsh/ingest",
+                                  json={"kind": "bubble", "text": "自检气泡",
+                                        "duration_ms": 0, "agent_id": "dsh"})
+            check_eq("ingest：kind=bubble 可写（说话气泡）", _r_bub.status_code, 200)
+            check_eq("ingest：bubble 被广播", bool(_r_bub.json().get("delivered")), True)
+
+            _r_stm = _client.post("/api/plugin/dsh/ingest",
+                                  json={"kind": "stream", "agent_id": "dsh",
+                                        "payload": {"frame": "text-chunks",
+                                                    "texts": ["自检"], "final_text": "自检"}})
+            check_eq("ingest：kind=stream 可写（逐 token）", _r_stm.status_code, 200)
+
+            _r_missing = _client.post("/api/plugin/dsh/ingest", json={"kind": "bubble"})
+            check_eq("ingest：bubble 缺 text 返回 400", _r_missing.status_code, 400)
+            _r_no_phase = _client.post("/api/plugin/dsh/ingest", json={})
+            check_eq("ingest：kind=phase 缺 phase 仍是 422", _r_no_phase.status_code, 422)
+            _r_bad_kind = _client.post("/api/plugin/dsh/ingest", json={"kind": "nonsense"})
+            check_eq("ingest：非法 kind 返回 400", _r_bad_kind.status_code, 400)
+
             # /strip（7.6 横条投递末端）同样受中间件保护，逐条验
             _s_show = _client.post("/api/plugin/dsh/strip",
                                    json={"kind": "show", "text": "自检内容"})

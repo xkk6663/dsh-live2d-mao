@@ -13,7 +13,7 @@
 import { emptyFacts, foldEvent } from './facts.js'
 import { phaseForFacts, pausedState, heartbeatState } from './phase-map.js'
 import { isWorkPhase, PHASES } from './phases.js'
-import { readProjection, summarizeContextPressure } from './projections.js'
+import { readContextPressure, summarizeContextPressure } from './projections.js'
 import { safeCall } from './util.js'
 
 /**
@@ -38,6 +38,8 @@ export const HEARTBEAT_MS = 15_000
  * @param {object} [opts.logger]
  * @param {number} [opts.reemitMs]
  * @param {number} [opts.heartbeatMs]
+ * @param {Function|object} [opts.projectionService] `ctx.sessionProjections`（惰性 getter 或实例）
+ * @param {Function|object} [opts.tokenMeterService] `ctx.tokenMeter`（0.3 起压力直读面；同上）
  */
 export function createConnector(opts = {}) {
   const pusher = opts.pusher
@@ -51,9 +53,11 @@ export function createConnector(opts = {}) {
   //              因为 connector 创建时服务可能还没就绪）；
   //   object   → 直接是服务实例（测试注入 mock 最方便）；
   //   缺省     → 功能关闭（老宿主没有该服务也不影响主链路）。
-  const projectionSource = typeof opts.projectionService === 'function'
-    ? opts.projectionService
-    : (opts.projectionService ? () => opts.projectionService : null)
+  const normalizeSource = (v) => (typeof v === 'function' ? v : (v ? () => v : null))
+  const projectionSource = normalizeSource(opts.projectionService)
+  // DSH 0.3：`ctx.tokenMeter.contextPressure(session)` 是压力的权威直读面
+  // （投影只是客户端派生视图），有就用它。
+  const tokenMeterSource = normalizeSource(opts.tokenMeterService)
 
   // 按 sessionId 分桶：多 session 并发时**不能串账**（M7 7.4 的基础）。
   // 主会话由 delegationDepth===0 / 无 parentSessionId 识别（见 M7 协议测绘 §5）。
@@ -149,10 +153,12 @@ export function createConnector(opts = {}) {
     // 后端 `_sanitize_state` 白名单只收**整数**（ingest.py `("turn","step",
     // "tool_calls","todos","ctx_pressure")` 那个循环），故这里取整。
     // 读不到（服务缺失 / key 未注册 / 抛异常）→ 不放字段，绝不拖垮主链路。
-    if (projectionSource && bucket.session) {
+    if ((projectionSource || tokenMeterSource) && bucket.session) {
       const pct = safeCall(() => {
-        const service = projectionSource()
-        const summary = summarizeContextPressure(readProjection(service, bucket.session, 'contextPressure'))
+        const projections = projectionSource ? projectionSource() : null
+        const tokenMeter = tokenMeterSource ? tokenMeterSource() : null
+        const view = readContextPressure(projections, tokenMeter, bucket.session)
+        const summary = summarizeContextPressure(view)
         const p = summary && summary.percent
         return typeof p === 'number' && Number.isFinite(p) ? Math.max(0, Math.round(p)) : null
       }, null)

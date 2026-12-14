@@ -5,6 +5,51 @@
 
 ---
 
+## v1.7.0（2026-12-14）· **适配 DSH 内核 0.3（0.3.0-rc.2）：事件正文迁移 + 四处 API 通道变更**
+
+内核把 `assistant/message` / `tool/result` 的正文挪进了 `data.message`，不跟随会**静默失效**
+（气泡不出字、streaming 态永不出现、工具名丢失）。按内核源码逐条对齐，并补 `engines.dsh` 声明。
+
+- **事件形状（`lib/facts.js`）**：新增 `messageOf()`，正文从 `data.message.content` 取，
+  旧形状 `data.content` 仍兼容；`tool/result` 只有 `toolCallId` → 用 `tool/call` 记的
+  callId→名字回查（上限 64，配对准删）；工具失败读 `message.isError` + `data.error.reason`；
+  `turn/end` 错误原因读 `reason.error.message`
+- **路由（`lib/index.js`）**：0.3 的 `WebRoute` 按 `kind:'exact'|'prefix'` 分桶、没有 `method`
+  字段 → 补 `kind:'exact'`（旧 `method` 保留给 0.2 宿主）
+- **宿主栅栏（`lib/security/fence.js`）**：0.3 删了 `connection.requestRejection`；
+  替代品 `admit()` 在插件 fork 里调用会抛 `cannot get property "connection.authentication"
+  without inject`（实测）→ **不代调**，由宿主 `WebRoute.auth`（缺省 required）承担认证，
+  插件保留回环/同源自校验；`status.fence.mode` 报 `requestRejection|host-auth|self-only`
+- **上下文压力（`lib/projections.js` / `lib/events.js`）**：0.3 没有 `sessionProjections.stateOf`，
+  改读 `getProjections(session,[key])`，压力优先直读 `tokenMeter.contextPressure(session)`；
+  `capabilities` 如实报 `read_faces`
+- **版本声明**：`package.json` 增 `engines.dsh = ">=0.3.0-rc.2 <0.4.0"`
+- **验证**：`npm run test:fast` **236/236**（新增 `test/kernel03-compat.test.js` 13 项，
+  用 0.3 真实形状驱动同一链路）；另起临时 profile 在真实 0.3 宿主里 emit 0.3 形状事件，
+  `/status` 实测 `planning→thinking→executing_tool→thinking→streaming` 与
+  `error/tool=shell/error=provider 429`，探针与临时 profile 已删
+- 细节与源码出处见 `docs/内核0.3适配-事件与API变更.md`
+
+### v1.7.0 同日补丁 · 后端 `/ingest` 补 `kind` 分派（心跳/气泡/流式三类信封曾被 422 全拒）
+
+把插件装进 **desktop profile** 接真桌宠后端跑闭环时才暴露（插件代码不变，改的是后端）：
+
+- **现象**：phase 推送正常推进，但插件日志反复"后端暂不可达（HTTP 422）"；
+  后端访问日志成片 `POST /api/plugin/dsh/ingest 422`
+- **根因**：插件 `transports/http.js` 对 `stream`/`bubble`/`heartbeat` **刻意不带 phase**
+  （本来没有 phase 语义），后端 `IngestPayload.phase` 却是必填 → 只有 phase 信封能进。
+  后果：**说话气泡一句话不出**（`announce` 从未被调）、**心跳长期失败**（总线 30s 判 offline；
+  一直被日志边车的心跳盖住，插件单独使用时才暴露）
+- **修法**：`IngestPayload` 增 `kind/payload/text/duration_ms`，`phase` 改为"仅 kind=phase 必填"
+  （缺 phase 仍 422，保持既有契约）；路由按 kind 分派到总线既有的
+  `emit / announce / stream / heartbeat`，**未新造任何总线概念**
+- **契约锁**：`dsh_adapter_selftest` +8 条（201→209）；插件 `e2e-ingest` +1 条，
+  真实后端断言三种 kind 必须 200（e2e 12/12）
+- **实证**：WS 抓到 `agent_bubble`（含 text/accent）与 `agent_stream`（texts/final_text）；
+  desktop profile 已装 `dsh-live2d-mao@1.7.0`（此前**根本没装**，桌面端桌宠一直无数据源）
+
+---
+
 ## v1.6.1（2026-11-01）· **修复：搜索结果同仓库出两张卡（topic × 精选重复）**
 
 精选 registry 与 topic 自动发现撞同一仓库时各渲染一张卡（精选卡还缺版本号显示 v?）。

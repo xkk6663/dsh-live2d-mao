@@ -48,6 +48,7 @@ DSH 专用 Live2D 桌宠：桌宠本体只认统一状态总线上的 12 态 pha
 | 桌宠外壳 `live2d-desktop/main.js` | `docs/DSH专用化阉割记录.md` §7.4（**外壳起不来三层真根因**：ELECTRON_RUN_AS_NODE / pet-instance 锁 / 工作目录回落 Mao） |
 | 设置页 / 泡泡页 | `settings-panel-inject.js` / `bubble-panel-inject.js` 头部注释 |
 | **要发版 / 上架市场** | ★ **`docs/SKILL-发布与版本迭代.md`**（门禁 → 版本号同步 → npm publish → 实机验证 → 市场 PR 全流程 + 故障速查） |
+| **DSH 内核升级 / 事件不生效** | ★ **`docs/内核0.3适配-事件与API变更.md`**（0.3 把 `assistant/message`/`tool/result` 正文挪进 `data.message`；路由 `kind`、`connection.admit`、投影 `getProjections` 四处变更 + 活体验证方法） |
 | 项目独立性 / Electron 权限 | `docs/项目独立性-技术分析.md`（AppContainer 沙箱、ACL 继承、方案 B） |
 | **大肥鱼对话页** `FeiyuChatPage.vue` / `useCompanionChat.js` | ★ **`docs/大肥鱼功能总览.md`**（消息模型、排序铁律、去重规则）+ `docs/大肥鱼多模态桥接-协议与修复.md`（协议与踩过的坑） |
 | **大肥鱼后端** `app/cloud_feiyu/**`、`routes/companion.py` | `docs/大肥鱼聊天-后端契约审计.md`（**契约陷阱**：chat-settings 不存在 / cancel 无效 / 一轮问答共用 request_id） |
@@ -79,6 +80,8 @@ cd C:\Users\xiao1\Mao-dsh-pet
 cd 澪Agent应用; npm run guard
 node tests\e2e_stream_pet.cjs
 node tests\e2e_pet_interaction.cjs   # 改了 live2d-pet.js 的交互层（抓取/物理/剪影/径向菜单）必跑
+node tests\e2e_pet_live_bus.cjs      # ★ 真 WS + 真后端四条通道落地（改了 ingest/strip/气泡/横条/徽标必跑）
+#   playwright 不在默认路径时：NODE_PATH=<repo>\澪Agent应用\node_modules node tests\e2e_pet_live_bus.cjs
 
 # 2. 插件（含架构红线守卫）
 cd ..\packages/dsh-live2d-mao; npm run test:fast; npm run test:e2e

@@ -137,6 +137,9 @@ export default {
         logger,
         projectionService: () => safeCall(
           () => ctx.get?.('sessionProjections') || ctx.sessionProjections, null),
+        // DSH 0.3：上下文压力的权威直读面（投影只是它的客户端派生视图）
+        tokenMeterService: () => safeCall(
+          () => ctx.get?.('tokenMeter') || ctx.tokenMeter, null),
       })
 
       // ── 6.2 事件订阅：DSH session 事件 → facts → phase ──
@@ -246,10 +249,8 @@ export default {
       // ── 7.5 projections：直读宿主服务，不用 session/follow ──
       // ⚠ 2026-10-17 清理：原有一个 `readProjectionsFor()` 包装（summarizeAll），
       //   但**从来没有调用方**（当时没有 UI 消费 projections）—— 死代码已删。
-      //   `projectionService` 保留：capabilities 路由用它如实报告该能力是否可用；
-      //   `lib/projections.js` 与它的测试也保留（未来接「上下文压力/用量」UI 时直接用）。
-      const projectionService = safeCall(
-        () => ctx.get?.('sessionProjections') || ctx.sessionProjections, null)
+      //   ⚠ 2026-12-14（内核 0.3）：apply 时刻取的 `projectionService` 快照也删了 ——
+      //   服务可能后到，capabilities 路由改为**请求时现取**（见下方 7.5_projections）。
 
       // 热重载/卸载时必须清干净：否则定时器与监听器泄漏到下一次 apply
       safeCall(() => root.effect(() => () => {
@@ -259,11 +260,16 @@ export default {
       // ── 6.4 安全栅栏三层 + 路由注册 ──
       const gate = createRejectionGate({
         connectionFence: () => {
-          // 宿主栅栏：较老 dsh 上可能不存在（whale #136）。缺失时回落到 ①+③，
-          // 且 createRejectionGate 在构造时就会打warn（不是等第一次请求）。
+          // 宿主栅栏：0.3 起 `requestRejection` 已被 `admit` 取代
+          // （`docs/upgrade-guide/v0.2.2-rc.2/connection-page-peer`：
+          //   Connection 移除 requestRejection，改用 admit）。
+          // 两者有一个可用就算"宿主栅栏在位"；都没有才回落到插件自校验。
           return safeCall(() => {
             const conn = (typeof ctx.get === 'function' ? ctx.get('connection') : null) || ctx.connection
-            return conn && typeof conn.requestRejection === 'function' ? conn : null
+            if (!conn) return null
+            const hasFence = typeof conn.requestRejection === 'function'
+              || typeof conn.admit === 'function'
+            return hasFence ? conn : null
           }, null)
         },
         warn: (msg) => safeCall(() => logger.warn(msg)),
@@ -273,6 +279,11 @@ export default {
       function registerRoute(route) {
         const inner = route && route.handler
         const wrapped = Object.assign({}, route, {
+          // ★ DSH 0.3 的路由表按 `kind` 分桶（`WebRoute.kind: 'exact' | 'prefix'`），
+          //   不再有 `method` 字段（`dsh-host-webserver/src/index.ts:113-125`）。
+          //   不写 `kind` 会落进 prefix 表 —— 能用，但 `/status` 会连 `/statusXXX`
+          //   一起吃，且与宿主"精确路径"语义不一致。旧的 `method` 保留给 0.2 宿主。
+          kind: 'exact',
           handler: async (req, res) => {
             if (gate.rejected(req, res)) return
             return inner(req, res)
@@ -358,11 +369,26 @@ export default {
               max: MAX_SESSION_BUBBLES,
               stack: bubbles.snapshot(),
             },
-            '7.5_projections': {
-              available: projectionService !== null,
-              service: 'sessionProjections',
-              note: '直读宿主服务；stateOf 对未注册 key 返回 undefined，已兜底',
-            },
+            '7.5_projections': (() => {
+              // 请求时现取，别用 apply 时刻的快照（服务可能后到）
+              const projections = safeCall(
+                () => ctx.get?.('sessionProjections') || ctx.sessionProjections, null)
+              const tokenMeter = safeCall(
+                () => ctx.get?.('tokenMeter') || ctx.tokenMeter, null)
+              return {
+                available: projections !== null || tokenMeter !== null,
+                service: 'sessionProjections',
+                pressure_service: 'tokenMeter',
+                // 0.3 读面：getProjections(session,[key]) / tokenMeter.contextPressure(session)
+                read_faces: {
+                  projections: projections && typeof projections.getProjections === 'function'
+                    ? 'getProjections' : (projections && typeof projections.stateOf === 'function' ? 'stateOf' : null),
+                  pressure: tokenMeter && typeof tokenMeter.contextPressure === 'function'
+                    ? 'tokenMeter.contextPressure' : null,
+                },
+                note: '直读宿主服务；未注册 key 返回空值，已兜底',
+              }
+            })(),
             '7.6_strip': {
               style_key: STRIP_STYLE_KEYS[0],
               style_keys: [...STRIP_STYLE_KEYS],

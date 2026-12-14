@@ -51,10 +51,12 @@ export const KNOWN_KEYS = Object.freeze([
 /**
  * 安全读一个 projection。
  *
- * 三层兜底，缺一不可：
- *   1. 服务不存在（较老 dsh / 服务未就绪）→ null；
- *   2. key 未注册（`stateOf` 返回 undefined，:129）→ null；
- *   3. `stateOf` 自身抛异常 → null。
+ * 读取面按**宿主内核版本**自适应（DSH 0.3 改了投影注册表的读 API）：
+ *   1. `service.getProjections(session, [key])` → `{values}`（0.3 起的主读面，
+ *      `ctx.sessionProjections.getProjections(subject, keys?)`，
+ *      见 `docs/subsystems/session-projection.zh.md`）；
+ *   2. `service.stateOf(session, key)`（0.2 的注册表直读，0.3 已移除）；
+ *   3. 服务不存在 / key 未注册 / 抛异常 → null。
  * **绝不抛**：projection 是"锦上添花"的信息，不该因为读不到就把主链路拖垮。
  *
  * @param {object} service `ctx.sessionProjections`
@@ -63,14 +65,48 @@ export const KNOWN_KEYS = Object.freeze([
  * @returns {any|null}
  */
 export function readProjection(service, session, key) {
-  if (!service || typeof service.stateOf !== 'function') return null
-  if (!session) return null
+  if (!service || !session) return null
   try {
-    const state = service.stateOf(session, key)
-    return state === undefined ? null : state
+    if (typeof service.getProjections === 'function') {
+      const snapshot = service.getProjections(session, [key])
+      const values = snapshot && snapshot.values
+      const value = values && typeof values === 'object' ? values[key] : undefined
+      return value === undefined ? null : value
+    }
+    if (typeof service.stateOf === 'function') {
+      const state = service.stateOf(session, key)
+      return state === undefined ? null : state
+    }
+    return null
   } catch (err) {
     return null
   }
+}
+
+/**
+ * 上下文压力视图：优先直读 `ctx.tokenMeter.contextPressure(session)`。
+ *
+ * 0.3 起 `dsh-token-meter` 明确把"读压力"收敛到 `ctx.tokenMeter`
+ * （`docs/subsystems/token-meter.zh.md`：同步返回 `{pressureTokens, contextWindow}`），
+ * 投影只是它的客户端派生视图；直读服务少一层投影 key 注册依赖。
+ * 服务缺失时回落到 `sessionProjections`（0.2 的路径）。
+ *
+ * @param {object|null} projections `ctx.sessionProjections`
+ * @param {object|null} tokenMeter  `ctx.tokenMeter`
+ * @param {object} session
+ * @returns {object|null}
+ */
+export function readContextPressure(projections, tokenMeter, session) {
+  if (!session) return null
+  if (tokenMeter && typeof tokenMeter.contextPressure === 'function') {
+    try {
+      const view = tokenMeter.contextPressure(session)
+      if (view && typeof view === 'object') return view
+    } catch (err) {
+      // 直读失败就走投影，别在这里抛
+    }
+  }
+  return readProjection(projections, session, 'contextPressure')
 }
 
 /**

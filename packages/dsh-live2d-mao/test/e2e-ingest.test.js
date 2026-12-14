@@ -130,6 +130,31 @@ test('6.5·E2E · ★ 12 态逐态打进真实后端，全部 200（无 400/422�
   }
 })
 
+test('6.5·E2E · ★ 心跳/气泡/流式三种 kind 不带 phase 也必须被后端接受', { skip: !READY && '后端不可用' }, async () => {
+  // ★ 2026-12-14 回归（内核 0.3 适配期抓到的真实缺陷）：
+  //   `transports/http.js` 的 buildBody 对 phase 以外的三种信封**不写 phase**
+  //   （heartbeat / bubble / stream 本来就没有 phase 语义）。后端 IngestPayload 曾把
+  //   phase 写成必填 → 这三类全被 FastAPI 422 拒掉。插件侧只看到"暂不可达"退避，
+  //   症状是：说话气泡一句话都不出、心跳长期失败（总线 HEARTBEAT_TIMEOUT_MS 到点判 offline）。
+  //   这条断言锁死"信封形状 ↔ 后端契约"，任何一侧改动都会被这里拦下。
+  const t = realTransport()
+  const pusher = createPusher({ transport: t, logger: quiet })
+
+  const hb = await pusher.pushHeartbeat()
+  assert.equal(hb.ok, true, '心跳必须被接受')
+  assert.equal(hb.status, 200, `心跳应 200（收到 ${hb.status}）`)
+
+  const bub = await pusher.pushBubble('E2E 气泡：插件说了一句话', 0)
+  assert.equal(bub.ok, true, '气泡必须被接受')
+  assert.equal(bub.status, 200, `气泡应 200（收到 ${bub.status}）`)
+  assert.equal(bub.body.kind, 'bubble')
+  assert.equal(bub.body.delivered, true, '气泡应真被广播（delivered=true）')
+
+  const stm = await pusher.pushStream({ frame: 'text-chunks', texts: ['逐', 'token'], final_text: '逐token' })
+  assert.equal(stm.ok, true, '流式必须被接受')
+  assert.equal(stm.status, 200, `流式应 200（收到 ${stm.status}）`)
+})
+
 test('6.5·E2E · 非法 phase **不会**到达后端（插件侧已拦）', { skip: !READY && '后端不可用' }, async () => {
   const t = realTransport()
   const pusher = createPusher({ transport: t, logger: quiet })

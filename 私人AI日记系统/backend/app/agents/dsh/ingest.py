@@ -283,6 +283,108 @@ def push_strip(
     }
 
 
+def push_bubble(
+    *,
+    text: str,
+    duration_ms: int = 0,
+    agent_id: str = "",
+    name: str = "",
+    accent: str = "",
+) -> dict[str, Any]:
+    """插件说**一句完整的话**（``announce`` → WS ``agent_bubble`` → 说话气泡）。
+
+    与 ``ingest`` 的分工：phase 表达"我在干什么"，本函数表达"我想说一句话"，
+    互不覆盖（总线 ``announce`` 的既有语义，见 ``agent_bus_service.py``）。
+
+    ★ 2026-12-14 补：插件侧 ``transports/http.js`` 的 ``kind:'bubble'`` 信封是
+    ``{kind, text, duration_ms}``，**不带 phase**。旧路由只认 phase，这类包被
+    FastAPI 以 422 拒掉，表现为"插件在说话气泡上一句话都不出"。
+    """
+    body = _as_text(text, 4000)
+    if not body:
+        raise ValueError("kind=bubble 需要非空 text")
+
+    aid = _as_text(agent_id, 60) or DEFAULT_AGENT_ID
+    aname = _as_text(name, 60) or DEFAULT_AGENT_NAME
+    aaccent = _as_text(accent, 20) or DEFAULT_ACCENT
+    ensure_registered(aid, aname, aaccent)
+    agent_bus_service.set_status(aid, "online")
+    agent_bus_service.heartbeat(aid)
+
+    try:
+        ms = max(0, int(duration_ms or 0))
+    except (TypeError, ValueError):
+        ms = 0
+    delivered = agent_bus_service.announce(aid, body, duration_ms=ms)
+    return {
+        "ok": True,
+        "agent_id": aid,
+        "kind": "bubble",
+        "delivered": bool(delivered),
+    }
+
+
+def push_stream(
+    *,
+    payload: dict[str, Any] | None = None,
+    agent_id: str = "",
+    name: str = "",
+    accent: str = "",
+) -> dict[str, Any]:
+    """插件推**逐 token 正文**（``stream`` → WS ``agent_stream``）。
+
+    ``payload`` 由插件自定（``texts`` / ``final_text`` / ``frame`` …），
+    总线只补身份字段后透传（**总线不认识任何具体插件**）。
+    与气泡的分工：``bubble`` 一句话说完由桌宠自己做打字机，``stream`` 按上游节奏增量追加。
+
+    ★ 2026-12-14 补：同样是因为信封不带 phase 而被旧路由 422 拒掉的通道。
+    """
+    body = payload if isinstance(payload, dict) else {}
+
+    aid = _as_text(agent_id, 60) or DEFAULT_AGENT_ID
+    aname = _as_text(name, 60) or DEFAULT_AGENT_NAME
+    aaccent = _as_text(accent, 20) or DEFAULT_ACCENT
+    ensure_registered(aid, aname, aaccent)
+    agent_bus_service.set_status(aid, "online")
+    agent_bus_service.heartbeat(aid)
+
+    delivered = agent_bus_service.stream(aid, body)
+    return {
+        "ok": True,
+        "agent_id": aid,
+        "kind": "stream",
+        "delivered": bool(delivered),
+    }
+
+
+def push_heartbeat(
+    *,
+    agent_id: str = "",
+    name: str = "",
+    accent: str = "",
+) -> dict[str, Any]:
+    """插件**存活心跳**：只报"我还在"，不改 phase、不动画（见总线 ``heartbeat``）。
+
+    ★ 2026-12-14 补：旧路由把 ``kind:'heartbeat'`` 也 422 掉了。后果比气泡更隐蔽：
+    插件侧心跳一直失败，总线的 ``HEARTBEAT_TIMEOUT_MS`` 到点就把 ``dsh`` 判成
+    ``offline`` —— DSH 明明在跑，桌宠徽标却显示"未运行"。之所以长期没被发现，
+    是因为日志边车（``dsh_adapter``）也在给同一个 agent 发心跳，把问题盖住了；
+    一旦插件形态单独使用（无边车跟随），就会直接暴露成"桌宠掉线"。
+    """
+    aid = _as_text(agent_id, 60) or DEFAULT_AGENT_ID
+    aname = _as_text(name, 60) or DEFAULT_AGENT_NAME
+    aaccent = _as_text(accent, 20) or DEFAULT_ACCENT
+    ensure_registered(aid, aname, aaccent)
+    agent_bus_service.set_status(aid, "online")
+    agent_bus_service.heartbeat(aid)
+    return {
+        "ok": True,
+        "agent_id": aid,
+        "kind": "heartbeat",
+        "delivered": True,
+    }
+
+
 def snapshot_for(agent_id: str) -> dict[str, Any]:
     """当前总线上的该 agent 快照（插件自检/联调用，只读）。"""
     agent = agent_bus_service.get(_as_text(agent_id, 60) or DEFAULT_AGENT_ID)
