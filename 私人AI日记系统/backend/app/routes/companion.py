@@ -232,6 +232,18 @@ async def companion_websocket(websocket: WebSocket):
     await pet_event_service.serve(websocket)
 
 
+class CompanionStartRequest(BaseModel):
+    """POST /api/companion/start 的可选入参（2026-12-14 新增，旧调用方不传也照旧）。
+
+    watch_pid   —— 桌宠外壳要盯着的宿主进程。缺省/非法 = 后端自己（老行为）。
+                   传 DSH 的 pid 后，DSH 一退出，桌宠的 parentWatchdog 会自己 quit。
+    launched_by —— `dsh` / `desktop` / 空，仅用于状态展示与自检，不参与判定。
+    """
+
+    watch_pid: int | None = Field(default=None, ge=1)
+    launched_by: str = Field(default="", max_length=32)
+
+
 class CompanionSettingsRequest(BaseModel):
     voice_enabled: bool = True
     pet_call_asr_engine: str = Field(
@@ -798,9 +810,11 @@ def _start_pet_with_screen_observation() -> bool:
     return bool(companion_service.load_config().get("voice_enabled", True))
 
 
-def _start_companion_runtime() -> tuple[dict[str, object], bool]:
+def _start_companion_runtime(
+    watch_pid: int | None = None, launched_by: str = ""
+) -> tuple[dict[str, object], bool]:
     was_running = companion_service.pet_running()
-    companion_service.start_pet()
+    companion_service.start_pet(watch_pid=watch_pid, launched_by=launched_by)
     should_wake = not was_running
     if should_wake:
         _start_pet_with_screen_observation()
@@ -816,8 +830,13 @@ def _stop_companion_runtime() -> None:
 
 
 def _restart_companion_runtime() -> tuple[dict[str, object], bool]:
+    # 2026-12-14：重启必须继承现有监护关系 —— 否则 DSH 托管的桌宠被重启一次就
+    # 改绑回后端 pid，之后 DSH 关了它还在（静默回退，极难发现）。
+    current = companion_service.pet_watch_status()
+    watch_pid = current.get("watch_pid") if current.get("alive") else None
+    launched_by = str(current.get("launched_by") or "") if current.get("alive") else ""
     _stop_companion_runtime()
-    companion_service.start_pet()
+    companion_service.start_pet(watch_pid=watch_pid, launched_by=launched_by)
     _start_pet_with_screen_observation()
     return _status_payload(), True
 
@@ -935,9 +954,16 @@ def _is_recent_playback_echo(transcript: str, reference: str) -> tuple[bool, flo
 
 
 @router.post("/start")
-async def companion_start(background_tasks: BackgroundTasks):
+async def companion_start(
+    background_tasks: BackgroundTasks,
+    payload: CompanionStartRequest | None = None,
+):
+    watch_pid = payload.watch_pid if payload is not None else None
+    launched_by = payload.launched_by if payload is not None else ""
     try:
-        status, should_wake = await asyncio.to_thread(_start_companion_runtime)
+        status, should_wake = await asyncio.to_thread(
+            _start_companion_runtime, watch_pid, launched_by
+        )
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"桌宠启动失败：{exc}") from exc
     except (ValueError, RuntimeError) as exc:

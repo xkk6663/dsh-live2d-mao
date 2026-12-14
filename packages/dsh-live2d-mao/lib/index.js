@@ -16,6 +16,8 @@
  */
 
 import { createConnector } from './events.js'
+import { createLauncher, isDesktopRuntime } from './launch.js'
+import { createConfigSchema } from './config.js'
 import { PHASES, WORK_PHASES, FACT_PHASES } from './phases.js'
 import { isTextOnlyMessage, extractText } from './facts.js'
 import { createPusher, AGENT_ID, AGENT_NAME, AGENT_ACCENT, PLUGIN_ID, PLUGIN_NAME } from './push/pusher.js'
@@ -65,6 +67,18 @@ const DESKTOP_BRIDGE_ROW_TEXT =
 const BRIDGE_SRC_MARK = '/dsh-live2d-mao/bridge.js'
 
 /**
+ * DSH 唤起桌宠的延迟（ms）。
+ *
+ * 不立刻拉的理由：apply 时刻 DSH 自己还在起窗口/加载 profile，这时再 spawn 一个
+ * uvicorn + Electron 会和宿主抢磁盘 IO，用户那边表现为"DBS 启动特别慢"。
+ * 900ms 足够 DSH 完成首屏，又不至于让桌宠明显迟到。
+ */
+const PET_AUTOSTART_DELAY_MS = 900
+
+/** 斜杠命令名（不带斜杠，必须小写）。 */
+const MAO_COMMAND_NAME = 'mao'
+
+/**
  * `bridge.js` 的响应体：一个**只做自证**的极小探针。
  *
  * 不碰 DOM、不碰业务、不依赖任何核心 API —— 只为回答一个问题：
@@ -84,6 +98,14 @@ const BRIDGE_JS_BODY = `/* dsh-live2d-mao bridge (self-check beacon only) */
 })()
 `
 
+/**
+ * 设置卡片 schema（可能为 undefined）。
+ *
+ * 只在 DSH 设置页需要时存在：拿不到 schemastery 的 profile（web/headless）
+ * 导出的就是 undefined，cordis 视为"无 schema"，插件照常加载 —— 详见 lib/config.js。
+ */
+export const Config = await createConfigSchema()
+
 export default {
   name: 'dsh-live2d-mao',
 
@@ -96,7 +118,7 @@ export default {
    * 所以：`apply()` 立刻执行，**第一件事就是注册注入行**（它不依赖任何服务），
    * 其余逻辑放进 `root.inject([...], cb)` 局部等待 —— 语义等价，但行的注册不再被推迟。
    */
-  apply(root) {
+  apply(root, config) {
     // ────────────────────────────────────────────────────────────────
     // ① 第一件事：注册注入行（不依赖任何服务，必须在 apply 同步段内完成）
     // ────────────────────────────────────────────────────────────────
@@ -122,10 +144,64 @@ export default {
     })
 
     // ────────────────────────────────────────────────────────────────
+    // ①.5 DSH 唤起桌宠（2026-12-14 用户裁决：桌宠依赖 DSH，不依赖电脑环境）
+    // ────────────────────────────────────────────────────────────────
+    // 位置讲究：**在注入行之后、等 webServer 之前**。这段不依赖任何宿主服务，
+    // 而 `root.inject(['webServer'])` 在服务慢时会推迟——把拉窗塞进去等于让桌宠
+    // 等 Web 服务就绪，白等几百毫秒。
+    //
+    // ⚠ 这里只做两件事：spawn 后端（如果没在跑）+ 发一个 HTTP POST。
+    //   窗口由后端 `companion_service.start_pet()` 拉起，插件不持有任何窗口（D4 不破）。
+    // ⚠ 全程异步且全 try/catch：它挂了不能影响事件推送主链路（launch.js 文件头边界②）。
+    const launcher = createLauncher({ config, logger: makeLogger() })
+    safeCall(() => {
+      let disposed = false
+      const timer = setTimeout(() => {
+        if (disposed) return
+        void launcher.autoStart(process.pid).then((result) => {
+          safeCall(() => console.info(
+            '[dsh-live2d-mao] pet autostart:',
+            JSON.stringify({
+              status: result && result.status,
+              bound: result && result.bound,
+              rebind_needed: result && result.rebindNeeded,
+              reason: result && result.reason,
+              watch_pid: process.pid,
+              desktop: isDesktopRuntime(),
+            }),
+          ))
+        })
+      }, PET_AUTOSTART_DELAY_MS)
+      root.effect(() => () => {
+        disposed = true
+        clearTimeout(timer)
+      })
+    })
+
+    // 控制入口：`/mao status|start|stop|doctor|autostart on|off`
+    // 嵌套在 webServer 回调里，用 `ctx.inject('commands')` 而非再写一个 `root.inject` ——
+    // 守卫测试锁死了"apply 里只有一个 root.inject(['webServer'])"（入口唯一的等待点），
+    // 而用 ctx.inject 嵌套不改变 apply 的等待结构，命令服务缺席时也不会拖住任何东西。
+
+
+    // ────────────────────────────────────────────────────────────────
     // ② 其余逻辑：等齐服务后再跑（等价于对象级 inject，但不再挡住 ①）
     // ────────────────────────────────────────────────────────────────
     root.inject(['webServer'], (ctx) => {
       const logger = makeLogger()
+
+      // ── 命令入口（零权限：只读后端状态 + 发 POST，不 spawn、不持窗口）──
+      safeCall(() => {
+        ctx.inject(['commands'], (cctx) => {
+          const table = cctx.commands
+          if (!table || typeof table.register !== 'function') return
+          safeCall(() => cctx.effect(() => table.register({
+            name: MAO_COMMAND_NAME,
+            description: '桌宠：status / start / stop / doctor / autostart on|off',
+            handler: (invocation) => handleMaoCommand(launcher, invocation),
+          })))
+        })
+      })
 
       // ── 推送层：传输无关（HTTP 优先；WS 为可选降级，见 transports/ws.js 注释）──
       const transport = createHttpTransport({})
@@ -301,6 +377,31 @@ export default {
         } catch (err) {}
       }
 
+      /**
+       * 读 JSON 请求体（设置页用）。**永不抛**：解析失败按空对象处理，
+       * 上限 64KB（这些请求只有两个布尔字段，别给内存留口子）。
+       */
+      const readBody = (req, limit = 64 * 1024) => new Promise((resolve) => {
+        const chunks = []
+        let size = 0
+        safeCall(() => {
+          req.on('data', (chunk) => {
+            size += chunk.length
+            if (size <= limit) chunks.push(chunk)
+          })
+          req.on('end', () => {
+            let parsed = {}
+            try {
+              parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+            } catch (err) {
+              parsed = {}
+            }
+            resolve(parsed && typeof parsed === 'object' ? parsed : {})
+          })
+          req.on('error', () => resolve({}))
+        }, () => resolve({}))
+      })
+
       // 注入行加载的前端资源：一个**自证用**的极小探针（不参与业务投递）。
       // 提供真实响应而不是让它 404 —— 否则"注入行到底进没进页面"无从验证，
       // 而且 404 会在 DSH GUI devtools 里刷红，看着像插件坏了。
@@ -345,9 +446,79 @@ export default {
         }),
       }))
 
+      // ── 设置页数据面（浏览器半侧 `lib/client.js` 用；同源 fetch，走同一套栅栏）──
+      // GET：偏好 + 轻量状态。**不在这里跑 doctor** —— 它有 2.5s×N 的 HTTP 探测，
+      //      放进"打开设置页"会让页面白屏等待。doctor 走按需的 pet-action。
+      safeCall(() => registerRoute({
+        method: 'GET',
+        path: '/dsh-live2d-mao/settings',
+        handler: async (req, res) => {
+          const backendOnline = await launcher.health()
+          const pet = await launcher.petStatus()
+          json(res, 200, {
+            ok: true,
+            prefs: launcher.prefs(),
+            backend_online: backendOnline,
+            pet,
+            runtime: { host_pid: process.pid, desktop: isDesktopRuntime() },
+          })
+        },
+      }))
+
+      // POST：改偏好（autoStart / spawnBackend）。写的是 state JSON ⇒ 与 `/mao autostart`
+      //       同源，不存在"设置页改了但启动时又按 schema 默认值来"的双真源。
+      safeCall(() => registerRoute({
+        method: 'POST',
+        path: '/dsh-live2d-mao/settings',
+        handler: async (req, res) => {
+          const body = await readBody(req)
+          const results = []
+          for (const key of ['autoStart', 'spawnBackend']) {
+            if (typeof body[key] === 'boolean') results.push(launcher.setPref(key, body[key]))
+          }
+          if (!results.length) {
+            json(res, 400, { ok: false, reason: 'body 需要 autoStart / spawnBackend 任一布尔字段' })
+            return
+          }
+          const failed = results.filter((r) => !r.ok)
+          json(res, failed.length ? 500 : 200, {
+            ok: failed.length === 0,
+            prefs: launcher.prefs(),
+            results,
+          })
+        },
+      }))
+
+      // POST：动作（start / stop / doctor）。start 是 force（用户手动点，忽略自启开关）。
+      safeCall(() => registerRoute({
+        method: 'POST',
+        path: '/dsh-live2d-mao/pet-action',
+        handler: async (req, res) => {
+          const body = await readBody(req)
+          const action = String(body.action || '')
+          if (action === 'start') {
+            const result = await launcher.autoStart(process.pid, { force: true })
+            json(res, 200, { ok: result.status === 'started', result })
+            return
+          }
+          if (action === 'stop') {
+            const result = await launcher.stopPet()
+            json(res, 200, { ok: Boolean(result.ok), result })
+            return
+          }
+          if (action === 'doctor') {
+            const report = await launcher.doctor(process.pid)
+            json(res, 200, { ok: true, doctor: report })
+            return
+          }
+          json(res, 400, { ok: false, reason: 'action 只能是 start / stop / doctor' })
+        },
+      }))
+
       safeCall(() => logger.info(
         '[dsh-live2d-mao] 连接器已就绪：' + AGENT_NAME + ' (' + AGENT_ID + ') → 桌宠总线'
-        + ' ｜ 12 态词汇已加载 ｜ 路由 /dsh-live2d-mao/status /dsh-live2d-mao/phases /dsh-live2d-mao/capabilities',
+        + ' ｜ 12 态词汇已加载 ｜ 路由 /dsh-live2d-mao/status /dsh-live2d-mao/phases /dsh-live2d-mao/capabilities'
+        + ' /dsh-live2d-mao/settings /dsh-live2d-mao/pet-action',
       ))
 
       // 只读：M7 B 档能力清单与运行时状态（如实标注可用性，便于排障）
@@ -401,6 +572,90 @@ export default {
       }))
     })
   },
+}
+
+/**
+ * `/mao` 命令处理器。
+ *
+ * 为什么要有命令而不是只靠设置页：桌宠**没起来时**设置页根本打不开（那页在桌宠窗口里），
+ * 而"为什么没起来"恰恰是用户最需要答案的时刻。命令是唯一在"桌宠缺席"时也能用的入口。
+ *
+ * 结果文本直接渲染在 DSH 会话里，不产生模型消息（`commands` 服务语义）。
+ */
+async function handleMaoCommand(launcher, invocation) {
+  const raw = String((invocation && invocation.rawInput) || '').trim().toLowerCase()
+  const [sub, arg] = raw.split(/\s+/)
+  const watchPid = process.pid
+
+  try {
+    if (!sub || sub === 'status') {
+      const pet = await launcher.petStatus()
+      if (!pet) {
+        return {
+          kind: 'error',
+          text: `后端不可达（${launcher.baseUrl}）。\n桌宠/后端都没跑：先在 DSH 里执行 /mao start，或手动跑一次仓库根的「启动桌宠.cmd」。`,
+        }
+      }
+      const watch = pet.watch || {}
+      const lines = [
+        `桌宠：${pet.running ? `运行中 pid=${pet.pid || '(外部渲染器)'} runtime=${pet.runtime_kind || '?'}` : '未运行'}`,
+        `监护：watch_pid=${watch.watch_pid || '-'} launched_by=${watch.launched_by || '-'} alive=${watch.alive === true}`,
+        `自启：${launcher.autoStartEnabled() ? '开（DSH 启动时自动拉起）' : '关'}`,
+      ]
+      if (pet.running && Number(watch.watch_pid) !== watchPid) {
+        lines.push(`提示：当前桌宠不是本 DSH 托管的（watch_pid≠${watchPid}），关 DSH 它不会退。执行 /mao start 之前先 /mao stop 可重新绑定。`)
+      }
+      return { kind: 'success', text: lines.join('\n') }
+    }
+
+    if (sub === 'start') {
+      const result = await launcher.autoStart(watchPid, { force: true })
+      if (result.status === 'started') {
+        return {
+          kind: 'success',
+          text: result.bound
+            ? `桌宠已启动并绑定到本 DSH（watch_pid=${watchPid}）。`
+            : '桌宠已在运行；当前监护关系不是本 DSH，如需重绑请先 /mao stop 再 /mao start。',
+        }
+      }
+      return { kind: 'error', text: `启动未完成：${result.status}${result.reason ? ` —— ${result.reason}` : ''}` }
+    }
+
+    if (sub === 'stop') {
+      const result = await launcher.stopPet()
+      return result.ok
+        ? { kind: 'success', text: '桌宠已停止。' }
+        : { kind: 'error', text: `停止失败：${result.reason || '后端无响应'}` }
+    }
+
+    if (sub === 'doctor') {
+      const report = await launcher.doctor(watchPid)
+      const lines = report.checks.map(
+        (c) => `${c.ok ? '[ok]' : '[!!]'} ${c.name}：${c.detail}`,
+      )
+      lines.push(`自启开关：${report.autoStart ? '开' : '关'}`)
+      if (report.backendLog) lines.push(`后端日志：${report.backendLog}`)
+      lines.push(report.ok ? '结论：链路完整。' : '结论：上面标 [!!] 的项需要处理。')
+      return { kind: report.ok ? 'success' : 'error', text: lines.join('\n') }
+    }
+
+    if (sub === 'autostart') {
+      if (arg !== 'on' && arg !== 'off') {
+        return { kind: 'error', text: `用法：/mao autostart on|off（当前：${launcher.autoStartEnabled() ? 'on' : 'off'}）` }
+      }
+      const ok = launcher.setAutoStart(arg === 'on')
+      return ok
+        ? { kind: 'success', text: `已${arg === 'on' ? '开启' : '关闭'}「每次启动 DSH 自动拉起桌宠」，下次 DSH 启动生效。` }
+        : { kind: 'error', text: '写入偏好失败（检查 DSH_HOME 是否可写）。' }
+    }
+
+    return {
+      kind: 'error',
+      text: `未知子命令：${sub}\n可用：status / start / stop / doctor / autostart on|off`,
+    }
+  } catch (err) {
+    return { kind: 'error', text: `命令执行失败：${err && err.message ? err.message : err}` }
+  }
 }
 
 /**

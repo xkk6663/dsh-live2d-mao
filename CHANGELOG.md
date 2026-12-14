@@ -5,6 +5,149 @@
 
 ---
 
+## v1.9.1（2026-12-14）· **修「桌宠壳」自检永远红叉：路径多算了一层**
+
+用户在设置页点「依赖自检」，六项里只有「桌宠壳」报 ✗「未找到 live2d-desktop（后端会退回 python 版桌宠）」，
+但同一份报告里「桌宠运行」是 `pid=21220 runtime=electron_live2d` —— 壳明明在跑。
+
+**根因**：`resolvePetShell()` 写死 3 次 `path.dirname`：
+
+```
+backendDir = C:\Users\xiao1\Mao-dsh-pet\私人AI日记系统\backend
+dirname ×1  → C:\Users\xiao1\Mao-dsh-pet\私人AI日记系统
+dirname ×2  → C:\Users\xiao1\Mao-dsh-pet        ← 仓库根（真实）
+dirname ×3  → C:\Users\xiao1                    ← 实际算成了这个
+```
+
+于是它去找 `C:\Users\xiao1\澪Agent应用\live2d-desktop`（不存在）⇒ 恒定红叉。
+后端 `_electron_pet_command()` 用的是 `settings.source_workspace_root`（实测 `C:\Users\xiao1\Mao-dsh-pet`），
+两边口径因此对不上。
+
+**修法**：改成从 `backendDir` **逐级向上最多 5 层**找 `澪Agent应用/live2d-desktop`，命中即用
+（同时仍要求 `node_modules/electron/dist/electron.exe` 与 `main.js` 都在）。目录摆法变了也不会误判。
+**纯展示层修复**：不参与任何拉起判定，桌宠行为零改动。
+
+新增回归 2 项（壳缺失→空 / 只有 exe 无 main.js→空 / 正常→命中），插件 **262/262**。
+
+---
+
+## v1.9.0（2026-12-14）· **DSH 设置页新增「桌宠」分区：开关、启停、依赖自检**
+
+用户反馈：「设置页没看到桌宠相关配置」。
+
+**先纠正一个认知**（这次查文档查实的）：DSH 0.3 的插件 `Config` schema **不渲染到设置页**——
+官方 ui-plugin-manager README 原文："自带配置的插件把配置渲染在本页而不是设置里"。
+schema 只让「插件」页出现配置控件。要进设置页，必须由**浏览器半侧**注册
+`settings.section` slot（ui-settings README §Filling the settings slots）。
+
+**新增浏览器半侧 `lib/client.js`**（lazy-CJS factory，`window.__ModuleLoader__.load`）：
+
+- 注册 `settings.section`，id `dsh-live2d-mao`，`order: 120`，导航名「桌宠」
+- 页面内容：后端/桌宠/绑定进程三行状态 → 两个开关（自动拉起 / 自动起后端）→
+  立即启动 / 停止 / 依赖自检 → 自检逐项 ✓✗ + 后端日志路径
+- 数据走**同源 fetch** 到插件自己的路由（与 `dsh-connect-workbuddy` 的 `__save` 同型），
+  鉴权交给宿主路由栅栏，不自造 token；UI 只用 `Switch / Button / Tag` 原语 + `--dsw-alias-*` 主题变量
+- `package.json` 增 `exports["./client"]` 与 `dsh.client { platform:'web', inject:[ui-slots,ui-primitives] }`
+
+**新增宿主侧数据面**（`lib/index.js`，全部过同一套三层栅栏）：
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/dsh-live2d-mao/settings` | 偏好 + 后端是否在线 + 桌宠状态（**不跑 doctor**，避免开页等 2.5s×N） |
+| POST | `/dsh-live2d-mao/settings` | 改 `autoStart` / `spawnBackend`（落 state JSON） |
+| POST | `/dsh-live2d-mao/pet-action` | `start` / `stop` / `doctor` |
+
+**顺带修掉一个真 bug**：`autoStartEnabled()` 旧实现让 `config.autoStart` 优先，而 schema
+写了 `.default(true)` ⇒ 它**永远是 boolean**，于是 `/mao autostart off` 和开关写进 state 的值
+被静默无视（"点了没反应"）。新优先级：**用户偏好（state）> 行配置 > 内置默认**，`spawnBackend` 同规则。
+
+测试：插件 **260/260**（新增 `client.test.js` 5 项：模块 id / slot 注册 / 渲染 / 开关 POST 等；
+路由守卫与偏好优先级断言同步更新）、e2e 12/12。
+
+---
+
+## v1.8.1（2026-12-14）· **拉起后端不再弹黑窗：改用 pythonw + 日志落盘**
+
+实机反馈：「启动 dsh 会自动弹桌宠了，但是这个终端可以隐藏一下」。
+
+**根因（进程树实证）**：插件 spawn 的是 venv 的 `Scripts\python.exe`，它是**转发器**——
+会把真正的 base python 作为**子进程**再拉一次（实测 `7144 → 33304`，同一秒），
+那个 base python 是控制台程序，自带 `conhost`（pid 39972），Windows Terminal 把它显示成黑窗，
+里面全是桌宠的 `[mao-pet] 数据目录 = ...` 与 electron 的 DeprecationWarning。
+
+Node 的 `detached + windowsHide` 隐藏的是**我们 spawn 的那一个**，管不住转发出来的第二层。
+对照实验（同一台机、同样参数）：
+
+| 解释器 | 子进程 | conhost | 结果 |
+|---|---|---|---|
+| `Scripts\python.exe` | python.exe | **有** | 弹窗（复现） |
+| `Scripts\pythonw.exe` | pythonw.exe | **无** | 不弹窗（修复） |
+
+- `lib/launch.js` `resolveBackendPython()`：优先 `pythonw.exe`（不存在才回退 `python.exe`）
+- `ensureBackend()`：`stdio` 从 `'ignore'` 改为 `['ignore', logFd, logFd]`，日志落
+  `~/.dsh/state/backend.log`。**必须落盘**：pythonw 无控制台，`sys.stdout/stderr` 为 `None`，
+  uvicorn 的 `StreamHandler` 会当场抛；给了真实 fd 反而把日志救回来了
+- `/mao doctor` 多打一行「后端日志：<路径>」
+- 后端 `companion_service.start_pet()`：桌宠的 stdout/stderr 同样重定向到
+  `%TEMP%\mao-pet-console.log`（`MIO_PET_CONSOLE_LOG` 可覆盖），不再继承调用方控制台——
+  以后从终端手动起后端也不会被桌宠日志刷屏
+
+测试：插件 **254/254**（launch 16→18）、e2e 12/12、后端 `companion_launch_selftest` 15/15。
+
+---
+
+## v1.8.0（2026-12-14）· **桌宠改由 DSH 唤起：开 DSH 就有桌宠，关 DSH 它自己走**
+
+用户裁决：「让桌宠更多地依赖 DSH 而不是电脑环境」「要发布的话肯定是一个插件就搞定」。
+于是从「双击脚本 / 开机自启」改为 **DSH 启动即唤起**，一次装包全自动。
+
+新链路（三步，全部由插件一个包编排）：
+
+```
+DSH 启动 → 插件 apply()
+   ├─ probe GET /health            → 后端没跑？detached spawn uvicorn（隐藏窗口）
+   ├─ POST /api/companion/start    → { launched_by:'dsh', watch_pid:<本进程> }
+   └─ 后端把 MIO_AGENT_PARENT_PID 写成 DSH 的 pid
+         └─ 桌宠外壳 parentWatchdog 盯它 → DSH 退出 1.5s 内自己 quit
+```
+
+**插件侧（`dsh-live2d-mao` 1.8.0）**
+
+- 新增 **`lib/launch.js`**（启动编排层）：`health / ensureBackend / waitHealthy /
+  startPet / stopPet / autoStart / doctor / setAutoStart`，依赖全可注入（fetch/spawn/delay/env）
+- 新增 **`lib/config.js`**：设置卡片 schema。`@deepseek-ai/schemastery` 在 web/headless profile
+  **不存在**（实测），所以用**动态 import + 失败降级**——拿到就出设置卡片，拿不到就导
+  `undefined`，插件照常加载，偏好退化为命令 + 本地 JSON。静态 import 会让 web profile 直接加载失败
+- `apply()` 里 900ms 后异步唤起（不拖慢同步段的注入行注册）；**全程 try/catch，失败只记日志**
+- 新增斜杠命令 **`/mao`**：`status`（桌宠/监护/自启）、`start`、`stop`、
+  `doctor`（6 项依赖自检）、`autostart on|off`。桌宠没起来时设置页打不开，
+  命令是唯一还能用的入口
+- **红线 D4 未被突破**：插件仍不持有窗口、不碰渲染；只做「spawn 后端进程」+「发一个 HTTP POST」
+
+**后端侧（`私人AI日记系统/backend`）**
+
+- `companion_service.start_pet(watch_pid=None, launched_by="")`：允许调用方指定**监护进程**；
+  缺省仍是后端自己（旧调用方零改动）。`pet_status()` 新增 `watch` 字段
+  （`watch_pid / launched_by / alive / self_pid`）
+- `POST /api/companion/start` 接受可选 body `{watch_pid, launched_by}`；不传照样工作
+- `POST /api/companion/restart` **继承现有监护关系** —— 否则重启一次就把桌宠偷偷改绑回后端，
+  「DSH 关了它还在」的老毛病会静默复发
+- 新增 `app/companion/companion_launch_selftest.py`：15 项（pid 判活 / status 形状 / 签名 / 路由可选 body）
+
+**验证**
+
+- 插件 `npm run test:fast` **252/252**（新增 `test/launch.test.js` 16 项）、`test:e2e` 12/12
+- 后端 `dsh_adapter_selftest` 209、`ingest_selftest` 63、`companion_launch_selftest` 15
+- 方案与实机验收步骤见 `docs/DSH唤起桌宠-启动托管方案.md`
+
+**已知边界**
+
+- 只有 Electron 桌面端会拉起（靠 `process.versions.electron` 判定），web/headless profile 不拉
+- 桌宠已在运行时**不擅自重启**：`/status` 报 `rebindNeeded`，要绑 DSH 需先 `/mao stop` 再 `start`
+- 后端进程 detached：DSH 关掉后后端继续服务（QQ 通道 / 日记 / 云端不能连坐）
+
+---
+
 ## v1.7.0（2026-12-14）· **适配 DSH 内核 0.3（0.3.0-rc.2）：事件正文迁移 + 四处 API 通道变更**
 
 内核把 `assistant/message` / `tool/result` 的正文挪进了 `data.message`，不跟随会**静默失效**

@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import struct
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -278,6 +279,13 @@ LIVE2D_PHASE_IDS = frozenset(
 _pet_process: subprocess.Popen | None = None
 _pet_runtime_kind = ""
 _pet_lock = threading.Lock()
+# 2026-12-14：桌宠监护进程。
+# 之前一律写 MIO_AGENT_PARENT_PID=后端 pid，于是「DSH 关了桌宠还留着」。
+# 现在允许调用方（DSH 插件）指定 watch_pid：桌宠外壳的 parentWatchdog 会盯着
+# 这个 pid，它没了桌宠 1.5s 内自己退出 —— 桌宠生死跟着 DSH，而不是跟着电脑。
+_pet_watch_pid = 0
+_pet_launched_by = ""
+_pet_watch_missing_since = 0.0
 _pet_activity_lock = threading.Lock()
 _pet_activity_revision = 0
 _pet_activity: dict[str, Any] = {
@@ -387,8 +395,49 @@ def pet_running() -> bool:
     return str(load_config().get("pet_renderer") or "classic") == "live2d" and _external_pet_renderer_connected()
 
 
-def start_pet() -> dict[str, Any]:
-    global _pet_process, _pet_runtime_kind
+def _open_pet_console():
+    """桌宠的 stdout/stderr 目标（落盘，不继承调用方控制台）。
+
+    为什么必须落盘（2026-12-14 用户实机反馈）：桌宠外壳 main.js 会打
+    `[mao-pet] 数据目录 = ...` 这类引导日志，electron 自己还有 DeprecationWarning。
+    Popen 不重定向时子进程继承父进程控制台 —— 后端若跑在终端里（手动启 / 某些
+    启动脚本），整个终端就被桌宠日志刷屏，还会跟着弹窗。落盘后既看得见，又不打扰。
+
+    写不进去就返回 None，调用方退化成 DEVNULL（宁可丢日志，绝不因此起不来）。
+    """
+    candidates = [
+        os.getenv("MIO_PET_CONSOLE_LOG", "").strip(),
+        str(Path(os.getenv("TEMP") or tempfile.gettempdir()) / "mao-pet-console.log"),
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        try:
+            target = Path(raw)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            return open(target, "ab", buffering=0)
+        except OSError:
+            continue
+    return None
+
+
+def start_pet(watch_pid: int | None = None, launched_by: str = "") -> dict[str, Any]:
+    """拉起桌宠外壳。
+
+    watch_pid  —— 桌宠要盯着的「宿主进程」。缺省 = 本后端进程（旧行为）。
+                  传 DSH 的 pid 时，DSH 一退出桌宠就自己关（见 live2d-desktop/main.js
+                  的 parentWatchdog）。
+    launched_by —— 谁拉起的（`dsh` / `desktop` / 空），只用于状态展示与自检，
+                  不参与任何判定。
+    """
+    global _pet_process, _pet_runtime_kind, _pet_watch_pid, _pet_launched_by
+    global _pet_watch_missing_since
+    try:
+        watch = int(watch_pid) if watch_pid else 0
+    except (TypeError, ValueError):
+        watch = 0
+    if watch <= 0:
+        watch = os.getpid()
     with _pet_lock:
         if _pet_process is not None and _pet_process.poll() is None:
             already_running = True
@@ -415,18 +464,35 @@ def start_pet() -> dict[str, Any]:
                 else Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "MioAgent"
             )
             env["MIO_PET_STATE_DIR"] = str(state_root / "Live2D桌宠")
-            env["MIO_AGENT_PARENT_PID"] = str(os.getpid())
+            env["MIO_AGENT_PARENT_PID"] = str(watch)
+            env["MIO_PET_LAUNCHED_BY"] = str(launched_by or "")
             env["MIO_PET_DISABLE_GPU"] = (
                 "1" if load_config().get("live2d_disable_gpu", False) else "0"
             )
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             command, _pet_runtime_kind = _pet_command()
-            _pet_process = subprocess.Popen(
-                command,
-                env=env,
-                cwd=str(settings.backend_dir),
-                creationflags=flags,
-            )
+            # 桌宠输出一律落盘：既不继承父控制台（防刷屏/防带窗），
+            # 也让 pythonw 起的后端（无控制台）不会因为 sys.stdout=None 出问题。
+            pet_console = _open_pet_console()
+            try:
+                _pet_process = subprocess.Popen(
+                    command,
+                    env=env,
+                    cwd=str(settings.backend_dir),
+                    creationflags=flags,
+                    stdout=pet_console if pet_console is not None else subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT if pet_console is not None else subprocess.DEVNULL,
+                )
+            finally:
+                # 句柄已在 CreateProcess 时复制给子进程，父进程立刻关掉才不会锁文件。
+                if pet_console is not None:
+                    try:
+                        pet_console.close()
+                    except OSError:
+                        pass
+            _pet_watch_pid = watch
+            _pet_launched_by = str(launched_by or "")
+            _pet_watch_missing_since = 0.0
     if already_running:
         return pet_status()
     time.sleep(0.35)
@@ -434,7 +500,8 @@ def start_pet() -> dict[str, Any]:
 
 
 def stop_pet() -> dict[str, Any]:
-    global _pet_process, _pet_runtime_kind
+    global _pet_process, _pet_runtime_kind, _pet_watch_pid, _pet_launched_by
+    global _pet_watch_missing_since
     external_renderer = _external_pet_renderer_connected()
     if external_renderer:
         from . import pet_event_service
@@ -450,6 +517,9 @@ def stop_pet() -> dict[str, Any]:
         except subprocess.TimeoutExpired:
             process.kill()
     _pet_runtime_kind = ""
+    _pet_watch_pid = 0
+    _pet_launched_by = ""
+    _pet_watch_missing_since = 0.0
     return pet_status()
 
 
@@ -583,6 +653,43 @@ def pet_activity_status() -> dict[str, Any]:
         }
 
 
+def _pid_alive(pid: int) -> bool:
+    """跨平台判活（只用于自检展示，不做终止决策）。"""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+        )
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def pet_watch_status() -> dict[str, Any]:
+    """桌宠监护关系（DSH 托管时 watch_pid 是 DSH 的进程）。"""
+    return {
+        "watch_pid": _pet_watch_pid,
+        "launched_by": _pet_launched_by,
+        "alive": _pid_alive(_pet_watch_pid) if _pet_watch_pid else False,
+        "self_pid": os.getpid(),
+    }
+
+
 def pet_status() -> dict[str, Any]:
     from . import pet_event_service
 
@@ -594,6 +701,8 @@ def pet_status() -> dict[str, Any]:
         "pid": _pet_process.pid if running and _pet_process is not None else None,
         "runtime_kind": _pet_runtime_kind if _pet_process is not None else ("external_renderer" if external_renderer else ""),
         "electron_available": _electron_pet_command() is not None,
+        # 2026-12-14 新增：谁的窗口（DSH 托管 / 后端托管），DSH 关窗后这里 alive=false
+        "watch": pet_watch_status(),
         "avatar_available": default_avatar_path() is not None,
         "sprite_states": sprites["states"],
         "sprite_set_ready": sprites["ready"],

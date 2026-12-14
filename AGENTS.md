@@ -44,10 +44,12 @@ DSH 专用 Live2D 桌宠：桌宠本体只认统一状态总线上的 12 态 pha
 | 横条 `#pet-strip` / `__mioPetStrip` | `docs/M7-7.6-横条通道契约.md` + `SRC-MAP` §2.1 |
 | **插件市场 / 热插拔 / 上架下架** | ★ **`docs/插件市场-契约.md`**（清单格式 + `/api/plugin/market/*` + loader 加载协议 + 事件名；前端/后端/渲染端三方实现的**唯一出处**） |
 | 插件 `packages/dsh-live2d-mao/lib/**` | `docs/M7-协议测绘-源码级.md`（事件→phase 映射）+ `docs/DSH专用化阉割计划.md` |
+| **DSH 设置页里的「桌宠」分区** `lib/client.js` | ★ `docs/DSH唤起桌宠-启动托管方案.md` §10（**Config schema 只进插件页，设置页必须注册 `settings.section`**；lazy-CJS factory 形态；写面只两条 POST 且只放回环） |
 | 后端 `app/agents/dsh/**` | `dsh_adapter.py` 头部注释 + `dsh_adapter_selftest.py` |
 | 桌宠外壳 `live2d-desktop/main.js` | `docs/DSH专用化阉割记录.md` §7.4（**外壳起不来三层真根因**：ELECTRON_RUN_AS_NODE / pet-instance 锁 / 工作目录回落 Mao） |
 | 设置页 / 泡泡页 | `settings-panel-inject.js` / `bubble-panel-inject.js` 头部注释 |
 | **要发版 / 上架市场** | ★ **`docs/SKILL-发布与版本迭代.md`**（门禁 → 版本号同步 → npm publish → 实机验证 → 市场 PR 全流程 + 故障速查） |
+| **桌宠随 DSH 自启/自退**（启动托管、`watch_pid`、`/mao` 命令、设置卡片降级） | ★ **`docs/DSH唤起桌宠-启动托管方案.md`**（时序 + 分层职责 + 实机验收 6 步 + 7 条边界；`lib/launch.js` 文件头有全部踩坑前提） |
 | **DSH 内核升级 / 事件不生效** | ★ **`docs/内核0.3适配-事件与API变更.md`**（0.3 把 `assistant/message`/`tool/result` 正文挪进 `data.message`；路由 `kind`、`connection.admit`、投影 `getProjections` 四处变更 + 活体验证方法） |
 | 项目独立性 / Electron 权限 | `docs/项目独立性-技术分析.md`（AppContainer 沙箱、ACL 继承、方案 B） |
 | **大肥鱼对话页** `FeiyuChatPage.vue` / `useCompanionChat.js` | ★ **`docs/大肥鱼功能总览.md`**（消息模型、排序铁律、去重规则）+ `docs/大肥鱼多模态桥接-协议与修复.md`（协议与踩过的坑） |
@@ -68,6 +70,7 @@ DSH 专用 Live2D 桌宠：桌宠本体只认统一状态总线上的 12 态 pha
 | **横条=流式正文** | 流式正文走横条，气泡只显示工具状态（用户二次对齐） |
 | **两仓库隔离** | 本仓库 `Mao-dsh-pet` 独立；`C:\Users\xiao1\Mao` 保持 v4.2.1 原样，绝不污染 |
 | **插件清单化**（2026-10-25） | 插件不再写死在 `dist/index.html`，改由 `数据/插件市场.json` 清单驱动动态加载；**市场本身内置（builtin）** —— 它若可停用，点一下就会把"重新启用"的入口一起关掉（自我锁死）。清单格式见 `docs/插件市场-契约.md` |
+| **桌宠随 DSH 生命周期**（2026-12-14） | 桌宠从「双击脚本 / 开机自启」改为 **DSH 启动即唤起**：插件 `apply` 里 probe/spawn 后端 → `POST /api/companion/start{watch_pid=<DSH pid>}` → 后端把 `MIO_AGENT_PARENT_PID` 写成 DSH 的 pid → DSH 退出桌宠 1.5s 内自退。**发布形态仍是"一个插件搞定"**（不做插件零权限、不要求用户先跑脚本）。D4 不破：插件仍不持有窗口，只 spawn 后端 + 发 HTTP。见 `docs/DSH唤起桌宠-启动托管方案.md` |
 
 ---
 
@@ -92,6 +95,8 @@ cd ..\..\私人AI日记系统\backend
 .venv\Scripts\python.exe -m app.agents.dsh.ingest_selftest
 # 插件市场清单层（改 market / loader / catalog 后必跑）
 .venv\Scripts\python.exe -m app.kernel.plugin_market_selftest
+# 桌宠监护关系（改 companion_service.start_pet / routes/companion /start 后必跑）
+.venv\Scripts\python.exe -m app.companion.companion_launch_selftest
 
 # 4. 插件契约 + 市场面板（改 plugins/** 或 kernel/** 后必跑）
 cd ..\..\私人AI日记系统\backend\probe_tmp

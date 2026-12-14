@@ -178,14 +178,21 @@ test('入口 · root.inject 只等 webServer（不拖住注入行）', () => {
   assert.deepEqual(h.record.injectCalls[0], ['webServer'])
 })
 
-test('入口 · 注册了 4 条只读路由', () => {
+test('入口 · 路由清单：4 条只读 + 设置页 3 个方法', () => {
   const h = makeHarness()
   plugin.apply(h.root)
-  const paths = h.record.routes.map((r) => r.path).sort()
+  const pairs = h.record.routes.map((r) => `${r.method} ${r.path}`).sort()
   // bridge.js：注入行加载的自证探针（**不参与业务投递**，见 lib/index.js 顶部长注释）。
   // 提供它而不是让它 404，是为了"注入行到底进没进页面"可被验证。
-  assert.deepEqual(paths, [
-    '/dsh-live2d-mao/bridge.js', '/dsh-live2d-mao/capabilities', '/dsh-live2d-mao/phases', '/dsh-live2d-mao/status',
+  // settings / pet-action：浏览器半侧（lib/client.js）的设置页数据面，见该文件头注释。
+  assert.deepEqual(pairs, [
+    'GET /dsh-live2d-mao/bridge.js',
+    'GET /dsh-live2d-mao/capabilities',
+    'GET /dsh-live2d-mao/phases',
+    'GET /dsh-live2d-mao/settings',
+    'GET /dsh-live2d-mao/status',
+    'POST /dsh-live2d-mao/pet-action',
+    'POST /dsh-live2d-mao/settings',
   ])
 })
 
@@ -212,11 +219,48 @@ test('入口 · bridge.js 只做自证：不碰 DOM、不依赖核心 API', asyn
   assert.ok(!body.includes('document.'), 'bridge 不应触碰 DOM')
 })
 
-test('入口 · 所有路由都是 GET（只读，无写面）', () => {
+test('入口 · POST /settings 空 body 给 400（不猜、不写盘）', async () => {
   const h = makeHarness()
   plugin.apply(h.root)
-  for (const r of h.record.routes) {
-    assert.equal(r.method, 'GET', `${r.path} 应为 GET`)
+  const route = h.record.routes.find((r) => r.method === 'POST' && r.path === '/dsh-live2d-mao/settings')
+  assert.ok(route, '设置页数据面必须注册')
+  const handlers = {}
+  const req = {
+    method: 'POST',
+    headers: { host: '127.0.0.1:19387' },
+    on(evt, cb) { handlers[evt] = cb; return req },
+  }
+  const res = {
+    statusCode: 0,
+    headers: {},
+    body: '',
+    setHeader(k, v) { this.headers[k] = v },
+    end(s) { this.body = s },
+  }
+  const done = route.handler(req, res)
+  setImmediate(() => {
+    handlers.data?.(Buffer.from('{}'))
+    handlers.end?.()
+  })
+  await done
+  assert.equal(res.statusCode, 400)
+  assert.match(String(res.body), /autoStart/)
+  // 注意：这里**只测 400**。带真值的 POST 会写用户真实 state 文件，
+  // 不能让它污染本机偏好（写入路径由 launch.test.js 用临时 DSH_HOME 覆盖）。
+})
+
+test('入口 · 写面只有设置页两条 POST，且都被同一套栅栏包着', () => {
+  const h = makeHarness()
+  plugin.apply(h.root)
+  const writes = h.record.routes.filter((r) => r.method !== 'GET')
+  assert.deepEqual(
+    writes.map((r) => `${r.method} ${r.path}`).sort(),
+    ['POST /dsh-live2d-mao/pet-action', 'POST /dsh-live2d-mao/settings'],
+    '写面必须收敛：新增写路由要先过安全评审（栅栏第③层只放回环）',
+  )
+  for (const r of writes) {
+    assert.equal(r.kind, 'exact', `${r.path} 必须是 exact（不要让 /settingsX 一起吃进来）`)
+    assert.equal(typeof r.handler, 'function')
   }
 })
 

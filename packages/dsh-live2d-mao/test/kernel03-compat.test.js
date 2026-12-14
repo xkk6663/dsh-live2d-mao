@@ -211,7 +211,8 @@ function makeHarness(opts = {}) {
 test('0.3 · 路由带 kind:exact（0.3 路由表按 kind 分桶，不再有 method 字段）', () => {
   const h = makeHarness()
   plugin.apply(h.root)
-  assert.equal(h.record.routes.length, 4)
+  // 4 条只读 + 设置页数据面 3 个（GET/POST /settings、POST /pet-action），均走同一栅栏
+  assert.equal(h.record.routes.length, 7)
   for (const r of h.record.routes) {
     assert.equal(r.kind, 'exact', `${r.path} 必须是 exact 路由`)
     assert.equal(typeof r.handler, 'function')

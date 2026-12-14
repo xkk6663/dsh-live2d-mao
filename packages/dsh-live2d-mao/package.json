@@ -1,7 +1,7 @@
 {
   "name": "dsh-live2d-mao",
-  "version": "1.7.0",
-  "description": "DSH-Live2D-Mao —— DSH 专用 Live2D 桌宠连接器：把 DSH 会话事件推导为 12 态 phase 并推给桌宠总线（只推事件，不持有窗口）",
+  "version": "1.9.1",
+  "description": "DSH-Live2D-Mao —— DSH 专用 Live2D 桌宠连接器：把 DSH 会话事件推导为 12 态 phase 并推给桌宠总线；DSH 启动时自动唤起桌宠（后端没起就先拉后端），桌宠生死随 DSH",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -13,6 +13,15 @@
   ],
   "type": "module",
   "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
   "icon": "./icon.png",
   "files": [
     "lib",
@@ -27,6 +36,12 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
     }
   },
   "engines": {
