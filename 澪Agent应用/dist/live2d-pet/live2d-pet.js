@@ -377,6 +377,21 @@
   // 空闲降帧：长时间无交互/无说话时降低渲染帧率，节省 GPU/CPU（长挂机友好）
   let lastPetActivityAt = performance.now()
   let petFpsDowngraded = false
+  // ★ 2026-11-14 用户裁决：「不希望降低桌宠帧率，高刷的桌宠才有栩栩如生的活人感」。
+  //   所以**默认永不降帧**（下面的空闲降帧巡检整段被 petPowerSave 门控，默认短路）。
+  //   需要省电的用户可运行 __mioSetPetPowerSave(true) 恢复旧行为（空闲 8s → 9fps）；
+  //   持久化在 localStorage.mio_pet_power_save（'1' = 省电开）。
+  let petPowerSave = false
+  try { petPowerSave = localStorage.getItem('mio_pet_power_save') === '1' } catch (_) {}
+  window.__mioSetPetPowerSave = (on) => {
+    petPowerSave = Boolean(on)
+    try { localStorage.setItem('mio_pet_power_save', petPowerSave ? '1' : '0') } catch (_) {}
+    if (!petPowerSave && petFpsDowngraded && app?.ticker) {
+      app.ticker.maxFPS = 0
+      petFpsDowngraded = false
+    }
+    return petPowerSave
+  }
   function markPetActivity() {
     lastPetActivityAt = performance.now()
     // 任何用户交互都算"被打扰过"，重置自语计时
@@ -603,8 +618,18 @@
     })
     app.stage.sortableChildren = true
     app.ticker.add(updateModelPerformance, undefined, -50)
-    // 空闲降帧巡检：连续 8 秒无交互/无说话 → 降到 9fps；有活动立即恢复
+    // ★ 2026-11-14 用户裁决：**不降帧**。原「连续 8 秒无交互 → 降到 9fps」会把呼吸/眨眼
+    //   变成幻灯片，与「高刷才有活人感」直接冲突；而且 DSH 长任务期间相位每 2s 重发
+    //   （REEMIT_MS）会把 currentActivity 一直续成 'responding'，这段巡检本来就几乎不会触发。
+    //   现在：默认永不降帧；只有 __mioSetPetPowerSave(true) 才回到旧行为。
     app.ticker.add(() => {
+      if (!petPowerSave) {
+        if (petFpsDowngraded && app?.ticker) {
+          app.ticker.maxFPS = 0   // 恢复默认（不限帧 = 跟显示器 vsync 走）
+          petFpsDowngraded = false
+        }
+        return
+      }
       if (currentActivity !== 'idle') { markPetActivity(); return }
       if (!petFpsDowngraded && performance.now() - lastPetActivityAt > 8000) {
         app.ticker.maxFPS = 9
@@ -882,17 +907,12 @@
       model.x = window.innerWidth / 2
       model.y = window.innerHeight * (0.5 + Number(settings.live2d_vertical_offset || 0))
     }
-    if (settings.live2d_keep_visible) clampModelToViewport()
+    // 位置不做任何限位（用户裁决：完全自由拖拽）。
+    // 历史遗留的 visibleBottomLimit()（定义后全仓零调用）与 clampModelToViewport()（空实现）
+    // 已于 2026-11-14 删除，避免"看着有个限位机制、其实什么都没做"的误解。
     updateSpeechBubblePosition(true)
     updateLockControlAnchor(true)
     reportModelBounds()
-  }
-
-  // 底部可见下限：以屏幕高度（DIP）为准，而不是窗口高度——
-  // 桌宠窗口是覆盖虚拟桌面的透明大画布（可能比屏幕高），模型 y 超过屏幕底对应坐标就会掉出物理屏
-  function visibleBottomLimit() {
-    const vh = Number(window.screen?.availHeight) || window.innerHeight
-    return Math.round(Math.min(window.innerHeight, vh) * 0.65)
   }
 
   // ★ B2 多屏 workArea clamp（2026-10-19，默认关）：
@@ -908,11 +928,6 @@
     const cx = Math.round(Math.max(wa.x + m, Math.min(wa.x + wa.width - m, Number(x) || 0)))
     const cy = Math.round(Math.max(wa.y + m, Math.min(wa.y + wa.height - m, Number(y) || 0)))
     return { x: cx, y: cy }
-  }
-
-  function clampModelToViewport() {
-    // 用户要求完全自由拖拽：上下/水平均不做任何限位，此函数为空操作（保留入口以防历史调用）
-    if (!model) return
   }
 
   function setParameter(id, value, weight = 1) {
@@ -1646,6 +1661,7 @@
     }, undefined, -60)
   }
 
+
   // ---- ⑥ 滚轮缩放（锚点锁死）----
   // 后端 desktop_pet_live2d.py 的 resize_window() 以窗口中心为锚；Electron 下窗口是
   // 覆盖全桌面的透明大画布、大小由 fitModel() 决定，所以补偿直接改 settings.position_*。
@@ -1790,6 +1806,9 @@
     return names
   }
 
+  // 速度估计的时间窗口（ms）：与帧率解耦的唯一旋钮（见 ③-a 处注释）
+  const VEL_WIN_MS = 90
+
   // ---- 每帧主循环（在 applyFrameParameters 里调用）----
   function updateInteractionLayer() {
     if (!model?.internalModel?.coreModel) return
@@ -1822,13 +1841,22 @@
     //   1e3~1e4 px/s² 的假加速度，匀速拖动时手臂一直抖（实测 7~15°）。
     //   48ms 窗口（3 帧）足够平滑帧抖动，又不会像低通那样引入明显滞后。
     phys.posHist.push({ t: now, x: px, y: py })
-    while (phys.posHist.length > 5) phys.posHist.shift()
+    while (phys.posHist.length > 12) phys.posHist.shift()
     let ivx = 0
     let ivy = 0
     let winMs = 0
-    if (!jumped && phys.posHist.length >= 3) {
-      const head = phys.posHist[phys.posHist.length - 3]
+    if (!jumped && phys.posHist.length >= 2) {
+      // ★ 2026-11-14：速度窗口改成**时间语义**（回看 ≥ VEL_WIN_MS），不再固定取"第 3 帧"。
+      //   原写法隐含"≈60fps 时窗口 48ms"的假设：帧率一变，窗口就在 32ms(60fps) ~ 222ms(9fps)
+      //   之间摆动，同一段匀速拖动算出的加速度能差 7 倍 —— 表现为高刷下手臂过度甩动、
+      //   且"匀速"与"急加速"的区分度被噪声吃掉（e2e [5] 的两条断言正是测这个）。
+      //   以时间为准后：60fps 取 ~6 帧、9fps 取 1~2 帧，任何帧率下输入一致。
       const tail = phys.posHist[phys.posHist.length - 1]
+      let head = phys.posHist[0]
+      for (let i = phys.posHist.length - 1; i >= 0; i -= 1) {
+        head = phys.posHist[i]
+        if (tail.t - head.t >= VEL_WIN_MS) break
+      }
       const span = (tail.t - head.t) / 1000
       winMs = span * 1000
       if (span > 0.006) {
@@ -5534,6 +5562,10 @@
     window.mioDesktop.setUiOpen(open)
   }
 
+  // ★ 2026-11-14 晚：像素级命中在真机上不可用，已整体回退（用户裁决）。
+  //   "自动穿透"的老语义：渲染层按**包围盒矩形**结论自己 setInteractive，
+  //   主进程再按矩形轮询兜底 —— 两处写同一个比特，虽然不优雅，但**按得到、拖得动**。
+  //   教训见 docs/桌宠交互层-2D动作与径向菜单-优化方案.md §17。
   function updateMousePassThrough(force = false, event = null) {
     if (clickThroughLocked()) {
       setInteractive(false)
@@ -6798,10 +6830,10 @@
       // 渲染层喂给 pixi-live2d 的视线聚焦。关键：把鼠标坐标压缩到模型周围区域再
       // focus——否则全屏坐标会映射成大幅转头/点头，看起来像"多动症"。
       window.mioDesktop.onMouseMove((pos) => {
-        if (!settings.live2d_follow_cursor || !model) return
         const x = Number(pos?.x)
         const y = Number(pos?.y)
         if (!Number.isFinite(x) || !Number.isFinite(y)) return
+        if (!settings.live2d_follow_cursor || !model) return
         const cx = model.x + model.width / 2
         const cy = model.y + model.height / 2
         const rangeX = Math.max(320, model.width * 1.1)
@@ -6840,7 +6872,9 @@
     await pollFeed()
     setInterval(pollStatus, electronRuntime ? 5000 : 1800)
     if (!electronRuntime) setInterval(pollFeed, 900)
-    setInterval(trackCursor, 80)
+    // ★ 2026-11-14：trackCursor 是 pywebview 时代的兜底（函数第一行就 return 掉 Electron），
+    //   原来在 Electron 下仍每 80ms 空跑一次；改成只在非 Electron 注册。
+    if (!electronRuntime) setInterval(trackCursor, 80)
     setInterval(idleTick, 1000)
     // A 档：启动空闲自语排期（设置已由上面的 pollStatus 加载完成）
     scheduleIdleTalk()

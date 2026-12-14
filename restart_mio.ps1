@@ -187,6 +187,9 @@ Write-Host "  instance: $instanceDir"
 # 不用 /api/companion/status —— 它依赖 Live2D 资源与磁盘写入，
 # 资源异常时返回 500 会让脚本误判"后端未运行"而重复拉起。
 $healthUrl = 'http://127.0.0.1:8000/api/companion/agents'
+# 桌宠存活探测用这个（只读状态，不碰 Live2D 资源）：pet.running 由「后端拉起的
+# 桌宠子进程存活」或「renderer 已连上 WS」决定，孤儿 electron 骗不过它。
+$petStatusUrl = 'http://127.0.0.1:8000/api/companion/status'
 # 本次改动新增的路由：就绪后**逐个确认存在**，否则等于白重启。
 $requiredRoutes = @(
     '/api/plugin/dsh/ingest',
@@ -450,7 +453,33 @@ if ($ready) {
 if ($SkipPet) {
     Write-Step '[4/4] -SkipPet：不动桌宠'
 } else {
-    $electronRunning = [bool](Get-Process -Name electron -ErrorAction SilentlyContinue)
+    # ── 桌宠存活判断（2026-11-03 加固：孤儿进程事故）─────────────────────────
+    # 旧实现只看进程名 `Get-Process -Name electron`：桌宠被 Windows 判 AppHang
+    # （事件 1002 / AppHangB1）强制关掉后，会留下一个**父进程已死、无窗口的孤儿
+    # electron.exe**（实测 ws≈88KB）。旧判断把这个孤儿当成"已在运行"，于是
+    # 16:20 连跑两次都写"桌宠已在运行，跳过"→ 用户侧表现＝"卡死、怎么重启都不出来"。
+    # 新判断以后端 /api/companion/status 的 pet.running 为准（renderer WS 心跳）；
+    # 判定"未运行"时先清残留 electron，避免新实例撞 pet-instance 锁起不来。
+    $petAlive = $null
+    try {
+        $petStatus = Invoke-RestMethod -Uri $petStatusUrl -TimeoutSec 3
+        if ($null -ne $petStatus.pet -and $null -ne $petStatus.pet.running) {
+            $petAlive = [bool]$petStatus.pet.running
+        }
+    } catch { $petAlive = $null }
+    $electronProcs = @(Get-Process -Name electron -ErrorAction SilentlyContinue)
+    if ($null -eq $petAlive) {
+        # 探测不可用（后端 500/超时）：退回旧逻辑，宁可不杀
+        $petAlive = ($electronProcs.Count -gt 0)
+    }
+    if (-not $petAlive -and $electronProcs.Count -gt 0) {
+        Write-Warn2 "      发现 $($electronProcs.Count) 个残留 electron 进程（后端判定桌宠未在运行），清理后重拉..."
+        foreach ($ep in $electronProcs) {
+            try { Stop-Process -Id $ep.Id -Force -ErrorAction Stop } catch {}
+        }
+        Start-Sleep -Milliseconds 1200
+    }
+    $electronRunning = $petAlive
     if ($electronRunning -and -not $ForcePet) {
         # 有意**不重启**桌宠：重启后端只让 WS 短暂断开，桌宠会自动重连，
         # 重启窗口会打断用户正在看的东西（且窗口是用户手动起的）。
