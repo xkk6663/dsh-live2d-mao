@@ -14,6 +14,7 @@
 [5] 活跃聚焦：emit 的优先级调度真的跑起来了（active 标志）
 [6] 不污染既有链路：`dsh` agent 与 `mao-pet` agent 各自独立，互不抢身份
 [7] 响应契约：ok/agent_id/phase/seq/throttled/phase_changed/active 字段齐备
+[8] 插件本体标记：默认 dsh 推 phase 必带 plugin_self（防重复徽标），会话 agent 不带
 
 设计原则与主自检一致：**不 mock 总线**——直接驱动真实 ``agent_bus_service``，
 断言真实副作用。总线是进程内单例，测试间用唯一 agent_id 隔离，避免串状态。
@@ -154,6 +155,24 @@ def test_state_sanitize() -> None:
         check("state 为 None/非 dict 时不抛异常", False, f"{type(exc).__name__}: {exc}")
 
 
+def test_plugin_self_marker() -> None:
+    section("[8] 插件本体标记：默认 dsh 推 phase 必带 plugin_self（防双徽标）")
+    T_SESSION = "mao-pet-selftest-session"
+    try:
+        ingest.ingest(phase="thinking", force=True, state={"tool": "pwsh", "plugin_owned": True})
+        agent = agent_bus_service.get(ingest.DEFAULT_AGENT_ID)
+        state = getattr(agent, "state", {}) if agent else {}
+        check("插件本体 state 带 plugin_owned", state.get("plugin_owned") is True, state)
+        check("插件本体 state 带 plugin_self", state.get("plugin_self") is True, state)
+
+        ingest.ingest(phase="thinking", agent_id=T_SESSION, force=True, state={"tool": "pwsh"})
+        sess = agent_bus_service.get(T_SESSION)
+        sess_state = getattr(sess, "state", {}) if sess else {}
+        check("会话 agent 不带 plugin_self", "plugin_self" not in sess_state, sess_state)
+    finally:
+        agent_bus_service.unregister(T_SESSION)
+
+
 def test_throttle() -> None:
     section("[4] 节流语义：同 phase 300ms 内被吃，force 可绕过")
     cleanup()
@@ -262,6 +281,7 @@ def main() -> int:
         test_phase_gate,
         test_autoregister,
         test_state_sanitize,
+        test_plugin_self_marker,
         test_throttle,
         test_active_focus,
         test_isolation,

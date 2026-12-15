@@ -53,6 +53,18 @@ const INIT = () => {
   window.addEventListener('unhandledrejection', (e) => {
     window.__rej.push(String((e.reason && e.reason.message) || e.reason))
   })
+  // 真 WS 帧留档：dsh 本体被 plugin_self 标记隐藏后，不能再靠"首枚 chip"判断
+  // phase 是否落地（徽标表里只有会话条目）。这里只旁路记录，不替换连接实现。
+  window.__wsFrames = []
+  const NativeWS = window.WebSocket
+  window.WebSocket = function (...args) {
+    const ws = new NativeWS(...args)
+    ws.addEventListener('message', (event) => {
+      try { window.__wsFrames.push(JSON.parse(event.data)) } catch (_) {}
+    })
+    return ws
+  }
+  window.WebSocket.prototype = NativeWS.prototype
   window.mioDesktop = {
     getState: () => Promise.resolve({ settings: {} }),
     setAlwaysOnTop() {}, setClickThroughLocked() {}, setInteractive() {},
@@ -136,32 +148,84 @@ async function main() {
   }
   check('横条真的显示且可见', strip.text.includes(stripText) && strip.visible, JSON.stringify(strip).slice(0, 120))
 
-  // ── [4] phase 通道：徽标切到「执行工具」──
+  // ── [4] phase 通道：WS agent_phase 真的落地 executing_tool ──
+  // 2026-12-15：dsh 本体 chip 被 plugin_self 标记隐藏（一个会话只画会话徽标），
+  // 因此不能再拿"首枚 chip"当判据；改看真 WS 帧，反而更贴近链路本身。
   const r4 = await post('/api/plugin/dsh/ingest', {
     kind: 'phase', phase: 'executing_tool', force: true,
     state: { tool: 'shell', plugin_owned: true },
   })
   check('ingest kind=phase 返回 200', r4.status === 200, JSON.stringify(r4))
-  let chip = { cls: '', text: '' }
-  for (let i = 0; i < 12; i += 1) {
-    chip = await page.evaluate(() => {
-      const el = document.querySelector('#agent-badge .agent-badge-chip')
-      return el ? { cls: String(el.className || ''), text: String(el.textContent || '') } : { cls: '', text: '' }
-    })
-    if (chip.cls.includes('p-executing_tool')) break
+  let phaseFrame = null
+  for (let i = 0; i < 15; i += 1) {
+    phaseFrame = await page.evaluate(() => (window.__wsFrames || []).find((f) => (
+      f && f.type === 'agent_phase' && f.payload && f.payload.agent_id === 'dsh'
+      && f.payload.phase === 'executing_tool'
+    )) || null)
+    if (phaseFrame) break
     await sleep(400)
   }
-  check('徽标切到 executing_tool（动画/状态徽标联动）',
-    chip.cls.includes('p-executing_tool'), JSON.stringify(chip).slice(0, 140))
+  check('WS agent_phase 落地 executing_tool（动画/状态徽标联动）',
+    Boolean(phaseFrame), JSON.stringify(phaseFrame).slice(0, 180))
 
   // ── [5] 回到 idle，收尾不卡在工具态 ──
   await post('/api/plugin/dsh/ingest', { kind: 'phase', phase: 'idle', force: true, state: { plugin_owned: true } })
   await sleep(1200)
-  const idleChip = await page.evaluate(() => {
-    const el = document.querySelector('#agent-badge .agent-badge-chip')
-    return el ? String(el.className || '') : ''
+  const idleFrame = await page.evaluate(() => (window.__wsFrames || []).some((f) => (
+    f && f.type === 'agent_phase' && f.payload && f.payload.agent_id === 'dsh'
+    && f.payload.phase === 'idle'
+  )))
+  check('回 idle 生效', idleFrame)
+
+  // ── [6] 上下文占用球：右键/径向「上下文」必须真的显示/隐藏球 ──
+  // 2026-12-15：只写 orb.hidden=true 时 .ctx-orb 的 display:inline-flex 会盖掉
+  // UA 的 [hidden]{display:none}，用户看到的就是"点了没反应"。本项真点两次。
+  // ⚠ 夹具必须用**会话 agent_id**：默认 dsh 身份修复后带 plugin_self，渲染端
+  //   按设计不画本体 chip；徽标容器 opacity=0 时球会一起收起（live2d-pet.js:3137），
+  //   拿会话 id 推 phase 才能同时测到 chip 与球的联动。
+  await post('/api/plugin/dsh/ingest', {
+    kind: 'phase', phase: 'thinking', force: true, agent_id: 'dsh:e2e-ctx-session',
+    state: { ctx_pressure: 55, plugin_owned: true },
   })
-  check('回 idle 生效', idleChip.includes('p-idle') || idleChip === '', JSON.stringify(idleChip))
+  let orbShown = false
+  for (let i = 0; i < 15; i += 1) {
+    orbShown = await page.evaluate(() => {
+      const o = document.getElementById('ctx-orb')
+      return Boolean(o && !o.hidden && getComputedStyle(o).display !== 'none')
+    })
+    if (orbShown) break
+    await sleep(400)
+  }
+  check('上下文球出现', orbShown)
+
+  const clickCtxItem = async () => {
+    await page.evaluate(() => window.__mioPetDebug && window.__mioPetDebug.activateSlot('badge'))
+    await sleep(250)
+    return page.evaluate(() => {
+      const b = [...document.querySelectorAll('.pie-sub-item')]
+        .find((x) => x.textContent.includes('上下文'))
+      if (!b) return false
+      b.click()
+      return true
+    })
+  }
+  const clickedHide = await clickCtxItem()
+  await sleep(900)
+  const orbHidden = await page.evaluate(() => {
+    const o = document.getElementById('ctx-orb')
+    return Boolean(o && getComputedStyle(o).display === 'none')
+  })
+  check('点「上下文」后球隐藏（display:none）', clickedHide && orbHidden,
+    JSON.stringify({ clickedHide, orbHidden }))
+
+  const clickedShow = await clickCtxItem()
+  await sleep(900)
+  const orbRestored = await page.evaluate(() => {
+    const o = document.getElementById('ctx-orb')
+    return Boolean(o && !o.hidden && getComputedStyle(o).display !== 'none')
+  })
+  check('再点一次球恢复显示', clickedShow && orbRestored,
+    JSON.stringify({ clickedShow, orbRestored }))
 
   const rej = await page.evaluate(() => window.__rej || [])
   check('页面无未捕获 Promise 异常', rej.length === 0, JSON.stringify(rej).slice(0, 200))

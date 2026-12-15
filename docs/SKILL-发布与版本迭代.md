@@ -42,10 +42,10 @@ node --test test/architecture.test.js test/bubble-stack.test.js test/entry.test.
   test/stream.test.js test/strip-remote.test.js test/strip.test.js
 # 期望：tests 262 / pass 262 / fail 0（test:e2e 12/12）
 
-# ② 后端自检（201 + 63 项）
+# ② 后端自检（215 + 66 项）
 cd ..\..\私人AI日记系统\backend
-.venv\Scripts\python.exe -m app.agents.dsh.dsh_adapter_selftest    # 期望 201/201
-.venv\Scripts\python.exe -m app.agents.dsh.ingest_selftest         # 期望 63/63
+.venv\Scripts\python.exe -m app.agents.dsh.dsh_adapter_selftest    # 期望 215/215
+.venv\Scripts\python.exe -m app.agents.dsh.ingest_selftest         # 期望 66/66
 
 # ③ 前端门禁 + E2E（18 项）
 cd ..\..\澪Agent应用
@@ -60,7 +60,8 @@ npm pack --dry-run
 ### `npm pack --dry-run` 验收标准
 
 必须满足：
-- ✅ `total files` 在 19~25 之间（含 5 张截图时 25）
+- ✅ `total files` 在 28 左右（v1.9.2 实测 28：5 张截图 + `lib/client.js` / `config.js` /
+  `launch.js` 等 1.9.x 新增文件；早期 19~25 的口径已过时，只要不含 `test/` 与 `mock.js` 即可）
 - ✅ **不含** `lib/push/transports/mock.js`（测试专用，已在 `files` 里用 `!` 排除）
 - ✅ **不含** `test/` 目录
 - ✅ **包含** `screenshots.json` + `assets/`（5 张截图，市场展示用）
@@ -422,8 +423,8 @@ npm version patch && npm publish
 
 ```
 □ 1. 分支确认：git branch --show-current == dsh-only-slim
-□ 2. 门禁全绿：插件 262 / adapter 209 / ingest 63 / guard / E2E 18 / live-bus 11
-□ 3. npm pack --dry-run：19~25 文件、无 mock.js、含 screenshots.json
+□ 2. 门禁全绿：插件 262 / adapter 215 / ingest 66 / guard / E2E 18 / 交互 55 / live-bus 14
+□ 3. npm pack --dry-run：约 28 文件、无 mock.js、含 screenshots.json
 □ 4. npm 版本号已改（package.json）
 □ 5. CHANGELOG 顶部已加对应版本条目
 □ 6. git commit + push origin dsh-only-slim:main

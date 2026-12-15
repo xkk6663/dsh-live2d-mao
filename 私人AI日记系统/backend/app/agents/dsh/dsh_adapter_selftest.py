@@ -692,6 +692,54 @@ def test_helpers() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 4b) 子进程不弹控制台（2026-12-15「开 DSH 一直闪终端」回归）
+# ---------------------------------------------------------------------------
+def test_hidden_console() -> None:
+    print("\n[4b] 子进程控制台隐藏（多会话扫描每 3s 跑一次 --once）")
+    hidden = dsh.hidden_console_kwargs()
+    if sys.platform == "win32":
+        flag = int(hidden.get("creationflags") or 0)
+        si = hidden.get("startupinfo")
+        check("CREATE_NO_WINDOW 已设置", bool(flag & getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+              f"kw={hidden}")
+        check("STARTF_USESHOWWINDOW 已设置",
+              bool(si is not None and int(si.dwFlags) & subprocess.STARTF_USESHOWWINDOW))
+        check("SW_HIDE 已设置",
+              bool(si is not None and int(si.wShowWindow) == int(subprocess.SW_HIDE)))
+    else:
+        check("非 Windows 不需要隐藏参数", hidden == {}, f"got={hidden!r}")
+
+    # 真跑一遍扫描（临时会话根 + 假 run），确认参数透传到了 --once 子进程
+    import tempfile
+
+    captured: dict[str, Any] = {}
+    real_run = dsh.subprocess.run
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"kind":"ready","facts":{}}', stderr="")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        session_dir = Path(tmp) / "slug" / "session-x"
+        session_dir.mkdir(parents=True)
+        (session_dir / "session.v4.jsonl.zstd").write_bytes(b"")
+        dsh.subprocess.run = fake_run  # type: ignore[assignment]
+        try:
+            dsh.DshAdapter()._scan_all_sessions({"sessions_root": tmp, "workspace": ""})
+        finally:
+            dsh.subprocess.run = real_run  # type: ignore[assignment]
+
+    check("扫描确实拉起 --once 边车", "--once" in captured.get("cmd", []),
+          f"cmd={captured.get('cmd')}")
+    for key, value in hidden.items():
+        got = captured.get("kwargs", {}).get(key)
+        # hidden_console_kwargs() 每次调用都新建 STARTUPINFO，比较 identity 必然失败
+        ok = got == value if key == "creationflags" else got is not None
+        check(f"--once 透传 {key}", ok, f"kwargs={captured.get('kwargs')}")
+
+
+# ---------------------------------------------------------------------------
 # 5) 总线注册与 phase 广播（在真实总线上跑一遍）
 # ---------------------------------------------------------------------------
 def test_bus_integration() -> None:
@@ -1286,6 +1334,7 @@ def main() -> int:
     test_sidecar_real_log()
     test_replay_real_events()
     test_helpers()
+    test_hidden_console()
     test_bus_integration()
     test_step_start_resets_output_flags()
     test_frontend_contract()

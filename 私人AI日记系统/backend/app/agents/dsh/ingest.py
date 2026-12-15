@@ -192,6 +192,15 @@ def ingest(
     agent_bus_service.heartbeat(aid)
 
     clean = _sanitize_state(state)
+    # ★ 2026-12-15 双徽标修复：插件本体（默认 `dsh` 身份）必须始终带 plugin_self。
+    #   边车 `_publish_facts` 会在 state 里写 plugin_self=True，桌宠渲染端据此跳过
+    #   "插件本体"这条 chip、只画 dsh:<sid> 会话徽标（badge_name=工作区名）。
+    #   但 emit() 是整包替换 state（agent_bus_service.py:383），且本模块的白名单
+    #   不收 plugin_self ⇒ 插件每次推 phase 都把标记抹掉 ⇒ 一个会话出现两条徽标
+    #   （DSH + 工作区名）。这里在写入总线前补回，比放宽白名单更精准：
+    #   只有"插件本体"身份受影响，会话 id / 其他 agent 不会被误标记。
+    if aid == DEFAULT_AGENT_ID:
+        clean["plugin_self"] = True
     before = agent_bus_service.get(aid)
     seq_before = int(before.seq) if before is not None else 0
     phase_before = str(before.phase) if before is not None else ""

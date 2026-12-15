@@ -196,6 +196,26 @@ def _resolve_sidecar_script() -> Path | None:
             continue
     return None
 
+
+def hidden_console_kwargs() -> dict[str, Any]:
+    """Windows 下让子进程**不弹控制台窗口**；非 Windows 返回空 dict。
+
+    2026-12-15 实机教训：多会话徽标扫描每 ``MULTI_SCAN_MS``(3s) 起一个
+    ``node dsh_log_stream.mjs --once``，那个 ``subprocess.run`` 没带本参数，
+    于是每次扫描都弹出一个 conhost —— 用户看到的就是「开 DSH 一直闪终端」。
+    主边车 ``DshLogSidecar.start()`` 早就有 CREATE_NO_WINDOW，这里统一口径，
+    **所有** node 子进程都走它，别再散落着写 creationflags。
+    """
+    if sys.platform != "win32":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": startupinfo,
+    }
+
 # DSH 进程名（用于在线/离线判定与 paused 上报）
 DSH_PROCESS_NAMES = ("DeepSeek Harness.exe", "dsh.exe")
 
@@ -654,12 +674,6 @@ class DshLogSidecar:
         ``loop`` 由调用方（事件循环所在线程）显式传入：``start`` 跑在工作线程里，
         那里没有运行中的事件循环，读线程需要用它把行投递回 asyncio 队列。
         """
-        creationflags = 0
-        startupinfo = None
-        if sys.platform == "win32":
-            # 不弹控制台窗口（桌宠后端本身是隐藏窗口启动的）
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-
         self._closing.clear()
         self.proc = subprocess.Popen(  # noqa: S603
             [self.node_path, str(self.script), *self.args],
@@ -670,8 +684,8 @@ class DshLogSidecar:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            creationflags=creationflags,
-            startupinfo=startupinfo,
+            # 不弹控制台窗口（桌宠后端本身是隐藏窗口启动的）
+            **hidden_console_kwargs(),
         )
         self._loop = loop
         self.last_message_at = loop.time()
@@ -1009,6 +1023,8 @@ class DshAdapter:
                     encoding="utf-8",
                     errors="replace",
                     timeout=25,
+                    # ★ 2026-12-15：这里每 3s 就跑一次，漏了它就会一直闪终端
+                    **hidden_console_kwargs(),
                 )
             except (OSError, subprocess.SubprocessError):
                 continue

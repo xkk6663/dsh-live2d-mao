@@ -256,3 +256,37 @@ package.json → dsh.client { platform:'web', inject:[ui-slots, ui-primitives] }
 修法：从 `backendDir` **逐级向上最多 5 层**找 `澪Agent应用/live2d-desktop`，命中即用
 （仍要求 `node_modules/electron/dist/electron.exe` 与 `main.js` 都在）。**纯展示层**，不参与拉起判定。
 回归 2 项；插件 262/262。
+
+---
+
+## 12. 2026-12-15：开 DSH 一直闪终端（多会话徽标扫描的子进程没藏控制台）
+
+**现象**：早上重开 DSH 后终端窗口不停闪。桌宠与后端都只启动了一次
+（`backend.log` 只有一条 spawn，`mao-pet-boot.log` 也只有一条），不是 1.8.1 那次黑窗复发。
+
+**取证**：30 秒进程采样抓到十几组短命进程：
+
+```
+35068 (pythonw 后端)
+ └ 17748 / 24996 / 2448 / 32936 / 39220 / 6000 / 19140 / 14776 / 7212 (node)
+     └ conhost.exe     ← 每 3~7 秒出现一个，就是它在闪
+```
+
+**根因**（源码行号）：
+
+- `app/agents/dsh/dsh_adapter.py:223` → `MULTI_SCAN_MS = 3000`
+- 主边车静默期每 3 秒调 `_scan_all_sessions()`，对每个活跃会话执行
+  `subprocess.run([node, dsh_log_stream.mjs, --session-id, sid, --once])`（原 1005 行），
+  **没带 `CREATE_NO_WINDOW`**；
+- 对比主边车 `DshLogSidecar.start()`（原 657~674 行）一直带 `CREATE_NO_WINDOW`，所以它不闪。
+  也就是说：昨晚修的是「主边车 + 后端 + 桌宠」，漏掉了「一次性扫描子进程」这条支线。
+- 为什么昨晚没暴露：扫描只针对 `ACTIVE_WINDOW_SECONDS=180` 内写过的会话，
+  昨晚没有新鲜会话；今早 DSH 新会话刚建立，于是每 3 秒扫一次。
+
+**修法**：抽 `hidden_console_kwargs()`（Windows 返回 `CREATE_NO_WINDOW` +
+`STARTUPINFO/STARTF_USESHOWWINDOW/SW_HIDE`，非 Windows 空 dict），
+**主边车 Popen 与 --once 扫描 run 共用同一口径**。回归 6 项（假 run 捕获 kwargs，
+断言参数确实透传到 `--once` 调用），DSH 适配器自检 **215/215**。
+
+**生效条件**：Python 代码改动必须重启后端（当前进程仍是旧代码）。
+按项目约定由用户手动重启；重启后观察 10 秒，不应再有 `node dsh_log_stream.mjs --once` 带 conhost。

@@ -3091,7 +3091,14 @@
     let orb = document.getElementById('ctx-orb')
     const show = ctxMeterEnabled() && typeof pct === 'number' && Number.isFinite(pct)
     if (!show) {
-      if (orb) orb.hidden = true
+      if (orb) {
+        orb.hidden = true
+        // ★ 2026-12-15 修复：`.ctx-orb` 的 CSS 显式 `display:inline-flex` 会盖掉
+        //   浏览器 UA 的 `[hidden]{display:none}`（实测 hidden=true 时 computed
+        //   display 仍为 flex），只写 hidden 会让「隐藏上下文占用」点了没反应。
+        //   必须显式写 display:none；重新开启时下方 3130-3131 会恢复 display。
+        orb.style.display = 'none'
+      }
       return
     }
     const box = document.getElementById('agent-badge')

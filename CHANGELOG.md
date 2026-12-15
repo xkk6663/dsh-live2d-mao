@@ -5,6 +5,33 @@
 
 ---
 
+## v1.9.2（2026-12-15）· **修「一直闪终端 / 双徽标 / 上下文按钮点了没反应」**
+
+三个实机问题，同一补丁批次修复：
+
+1. **开 DSH 一直闪终端**：多会话徽标扫描每 3 秒起一个 `node dsh_log_stream.mjs --once`，
+   那条 `subprocess.run` 漏了 `CREATE_NO_WINDOW`，每次扫描弹一个 conhost。
+   抽出 `hidden_console_kwargs()`，主边车 `Popen` 与 `--once` 扫描 `run` 统一口径。
+   回归 6 项，DSH 适配器自检 **215/215**。
+2. **一个会话两条徽标**：边车写的 `plugin_self=True` 被插件推送 phase 时的
+   `agent_bus_service.emit()` 整包替换冲掉（ingest 白名单不收该字段），
+   于是「DSH 本体 + 工作区名」双 chip。修法：在 `ingest()` 对默认 `dsh` 身份
+   写入前强制补回 `plugin_self=True`，不误伤会话 agent；自检 **66/66**。
+   真链路 e2e 的 phase 断言改看 WS `agent_phase` 帧，不再依赖「首枚 chip」。
+3. **上下文占用球点隐藏没反应**：点击本身生效（`localStorage` 0↔1），
+   但隐藏分支只写 `orb.hidden=true`，`.ctx-orb` 的显式 `display:inline-flex`
+   盖过 UA 的 `[hidden]{display:none}`；改为显式 `style.display='none'`。
+   `live2d-pet.js?v=` 升到 `20261215-ctxtoggle`；真链路 e2e 新增「点隐藏→球消失→再点恢复」，
+   **14/14 通过**。
+
+**验证**：前端 guard 通过；真链路 14/14、流式 18/18、交互 55/55；
+插件 test:fast 262/262、test:e2e 12/12；后端 adapter 215/215、ingest 66/66、py_compile 通过。
+
+**生效条件**：Python 改动需重启后端（按约定由用户手动重启）；
+桌宠渲染端改动随 DSH 重启自动拉起新进程生效（缓存键已升）。
+
+---
+
 ## v1.9.1（2026-12-14）· **修「桌宠壳」自检永远红叉：路径多算了一层**
 
 用户在设置页点「依赖自检」，六项里只有「桌宠壳」报 ✗「未找到 live2d-desktop（后端会退回 python 版桌宠）」，
