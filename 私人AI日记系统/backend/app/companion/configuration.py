@@ -247,6 +247,7 @@ class ConfigurationService:
         if data["pet_idle_beat_max_seconds"] < data["pet_idle_beat_min_seconds"]:
             data["pet_idle_beat_max_seconds"] = data["pet_idle_beat_min_seconds"]
         data["pet_press_bounce_enabled"] = bool(data.get("pet_press_bounce_enabled", True))
+        data["pet_cover_enabled"] = bool(data.get("pet_cover_enabled", False))
         data["position_x"] = max(-10000, min(10000, int(data.get("position_x", 80))))
         data["position_y"] = max(-10000, min(10000, int(data.get("position_y", 420))))
         return data
@@ -409,6 +410,7 @@ class ConfigurationService:
         if normalized["pet_idle_beat_max_seconds"] < normalized["pet_idle_beat_min_seconds"]:
             normalized["pet_idle_beat_max_seconds"] = normalized["pet_idle_beat_min_seconds"]
         normalized["pet_press_bounce_enabled"] = bool(normalized.get("pet_press_bounce_enabled", True))
+        normalized["pet_cover_enabled"] = bool(normalized.get("pet_cover_enabled", False))
         normalized["position_x"] = max(-10000, min(10000, int(normalized.get("position_x", 80))))
         normalized["position_y"] = max(-10000, min(10000, int(normalized.get("position_y", 420))))
         return normalized

@@ -324,6 +324,10 @@ export default {
           <h2>桌面行为</h2>
           <div class="settings-list">
             <label class="settings-item">
+              <span><strong>桌宠翻唱</strong><small>打开后每天自动翻唱一首歌，也会响应聊天里的「翻唱《歌名》」和上传音频；关闭后不自动翻唱、也不触发翻唱任务</small></span>
+              <span class="switch-control"><input v-model="companionStatus.pet.settings.pet_cover_enabled" type="checkbox" /><i /></span>
+            </label>
+            <label class="settings-item">
               <span><strong>桌宠对话模型</strong><small>只控制桌宠独立对话，不影响主应用和 QQ</small></span>
               <select v-model="companionStatus.pet.settings.pet_chat_model_id" @change="handlePetModelChange"><option value="auto">自动选择</option><option v-for="model in modelOptions" :key="model.id" :value="model.id">{{ model.display_name || model.model }}</option></select>
             </label>

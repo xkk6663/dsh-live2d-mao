@@ -188,6 +188,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ui_theme_custom_ink": "#20303a",
     # 按压 Q 弹反馈
     "pet_press_bounce_enabled": True,
+    # ★ 2026-12-16 用户裁决：桌宠翻唱总开关。关闭时每日自动翻唱不触发，
+    #   聊天里「翻唱《X》」/上传音频也不起翻唱任务；设置页「桌宠 → 行为」可开关。
+    "pet_cover_enabled": False,
     "position_x": 80,
     "position_y": 420,
 }

@@ -1,5 +1,8 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
+# routes/relay.py 使用 Form/UploadFile 表单， FastAPI 启动注册路由时强依赖 python-multipart；
+# 缺失会在 import app.main 时直接 RuntimeError 退出（新机 D3 缺陷）。
+python-multipart==0.0.37
 jinja2==3.1.5
 python-dotenv==1.0.1
 httpx==0.28.1

@@ -2735,9 +2735,18 @@
   // 三个能力都在 pet-sound.js / pet-idle-talk.js 里自足实现，这里只做**接线**：
   // 桌宠主文件不关心音色怎么合成、台词池有什么，只决定"何时触发"。
 
-  // 播放交互音效（尊重桌面设置开关与音量；事件级配置由 settings 下发）
+  // ★ 2026-12-15：状态音效本机快捷开关（右键 → 状态 → 状态音效）。
+  //   与 ctx-meter 同族：纯本机显示/体验偏好，存 localStorage，**不写后端设置**，
+  //   所以设置页的 pet_sound_enabled 仍是全局总开关，这里是桌宠窗口的"一键静音"。
+  //   默认开（无键时 !=='0' 为真），与后端默认 enabled 一致；关时 petSound() 统一拦，
+  //   连 phase 跳变触发的 switch/task_end/ask 等定时音效一起掐掉。
+  const petSoundEnabled = () => localStorage.getItem('mio_pet_sound_enabled') !== '0'
+
+  // 播放交互音效（尊重桌面设置开关 + 本机快捷开关 + 音量；事件级配置由 settings 下发）
   function petSound(name) {
     try {
+      // 本机快捷开关在最外层拦：关掉后所有来源（相位切换/按压/交接）都不出声
+      if (!petSoundEnabled()) return false
       const api = window.__mioPetSound
       if (!api) return false
       api.setEnabled(settings.pet_sound_enabled !== false)
@@ -5964,8 +5973,11 @@
     }
     if (slotId === 'badge') {
       const badgeOn = agentBadgeEnabled()
+      const soundOn = petSoundEnabled()
       const list = [
         { action: 'agent-badge', label: badgeOn ? '隐藏徽标' : '显示徽标', on: badgeOn },
+        // ★ 2026-12-15 状态音效开关：与徽标/上下文同槽，关掉即一键静音所有状态反馈音
+        { action: 'pet-sound', label: soundOn ? '关闭状态音效' : '开启状态音效', on: soundOn },
       ]
       // 徽标本体隐藏时，上下文子项没有意义（与旧菜单的 hidden 判定同源）
       if (badgeOn) list.push({ action: 'ctx-meter', label: '上下文', on: ctxMeterEnabled() })
@@ -6090,6 +6102,17 @@
   function runCoreMenuAction(action) {
     const id = String(action || '')
     if (!id) return false
+    // ★ 2026-12-15 状态音效开关：只有径向二级菜单有这一项（竖排旧菜单没有对应按钮），
+    //   必须在这里**先于** button 查找处理，否则会被下面的 `if (!button)` 当成插件项
+    //   弹「由插件提供，暂无入口」。纯本机偏好写 localStorage，不碰后端。
+    if (id === 'pet-sound') {
+      const nowEnabled = !petSoundEnabled()
+      localStorage.setItem('mio_pet_sound_enabled', nowEnabled ? '1' : '0')
+      updateContextMenuLabels()
+      // 开→给一声 press 即时确认；关→不播（petSound 自己会按新值拦掉）
+      if (nowEnabled) petSound('press')
+      return true
+    }
     if (id === '__reset-position') {
       resetToDefaultPosition().catch(() => {})
       return true

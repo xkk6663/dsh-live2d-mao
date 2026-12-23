@@ -365,6 +365,9 @@ class CompanionSettingsRequest(BaseModel):
     ui_theme_custom_accent: str = ''
     ui_theme_custom_ink: str = ''
     pet_press_bounce_enabled: bool = True
+    # ★ 2026-12-16：桌宠翻唱总开关（每日自动翻唱 + 聊天点歌/上传音源）。
+    #   必须在请求模型里声明，否则 PATCH 会被 exclude_unset/白名单静默丢弃。
+    pet_cover_enabled: bool = False
 
 
 class AvatarRequest(BaseModel):
@@ -1860,6 +1863,14 @@ async def companion_sprite_sheet_save(payload: SpriteSheetRequest):
     return await asyncio.to_thread(_status_payload)
 
 
+def _cover_feature_enabled() -> bool:
+    """桌宠翻唱总开关（设置 → 桌宠 → 行为）。插件未装/读取失败一律按关闭处理。"""
+    try:
+        return bool(cover_service.is_cover_enabled())
+    except Exception:
+        return False
+
+
 def _handle_cover_request(
     title: str,
     *,
@@ -2021,6 +2032,14 @@ async def companion_chat(payload: CompanionChatRequest):
     #   一种用途，所以带音频即视为翻唱请求——跳过搜歌，上传音源直接进管线。
     #   歌名优先取文本里的《书名号》，否则用文件名。
     if payload.audios:
+        if not _cover_feature_enabled():
+            detail = normalize_error_detail(
+                "桌宠翻唱功能已关闭，可在「设置 → 桌宠 → 行为」里打开后再发音频或点歌。",
+                code="cover_disabled",
+                request_id=claim.client_request_id,
+            )
+            db.fail_chat_request(claim.client_request_id, http_status=400, error=detail)
+            raise HTTPException(status_code=400, detail=detail)
         audio_item = payload.audios[0]
         audio_source = cover_service.save_upload_source(audio_item.data_url, audio_item.name)
         if audio_source is None:
@@ -2166,7 +2185,12 @@ async def companion_chat(payload: CompanionChatRequest):
                 #   直接起本地 WSL RVC 管线（music_proxy 搜歌 → 分离 → 换声 → 混音），
                 #   成品经 agent_audio（点歌通路同款形状）回桌宠。
                 #   用 cloud_feiyu 身份发事件 → 前端白名单（useCompanionChat.js:585）零改动。
-                cover_request = cover_service.try_parse_cover_request(message)
+                # ★ 2026-12-16：总开关关闭时跳过翻唱解析，按普通对话交给云端大肥鱼。
+                cover_request = (
+                    cover_service.try_parse_cover_request(message)
+                    if _cover_feature_enabled()
+                    else None
+                )
                 if cover_request and not is_plugin_command(message):
                     return _handle_cover_request(
                         cover_request["title"],

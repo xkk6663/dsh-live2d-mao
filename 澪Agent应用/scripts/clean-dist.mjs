@@ -19,6 +19,12 @@
 //   node scripts/clean-dist.mjs            # 只核查，有问题退出码 1（可当提交前门禁）
 //   node scripts/clean-dist.mjs --apply    # 执行清理：残留移入回收区（不硬删）
 //
+// ★ 2026-12-23 缺陷修复 D1：--apply **不再自动给悬空 chunk 生成占位**。
+//   历史上的自动兜底会把"入口引用了没交付的 CompanionPage/FeiyuChatPage chunk"
+//   悄悄变成"能过 guard 的快速失败页面"（白屏但不报错），从而掩盖发布缺陷。
+//   仅 trim-pages 声明的 5 个阉割页允许占位（由 trim-pages 显式改写引用，本脚本看到的是已存在的 stub）；
+//   其余悬空 assets 一律阻断，必须补源码重新 build:dist。
+//
 // 清理约定：残留统一移到仓库根 .dist-cleanup-safety-<日期>/（保持相对路径），可随时捞回。
 // 幂等：清干净后再跑应输出「全部通过」。
 // ============================================================================
@@ -36,8 +42,6 @@ const STAMP = new Date().toISOString().slice(0, 10)
 const TRASH = path.join(ROOT, `.dist-cleanup-safety-${STAMP}`)
 
 const RES_DIR = new Set(['models', 'libs', 'node_modules'])
-const STUB_JS = '_trimmed-stub.js'
-const STUB_CSS = '_trimmed-stub.css'
 
 if (!fs.existsSync(DIST)) {
   console.error(`找不到 dist：${DIST}`)
@@ -138,8 +142,6 @@ const stubHits = [...dangling.keys()].filter((d) => d.startsWith('assets/')).sor
 // _trim.wav）或"相对模型目录的清单路径"（如 expressions/love.exp3.json），
 // 由静态扫描无法分辨。单独列出来仅供人工扫一眼，避免真问题被淹没。
 const otherDangling = [...dangling.keys()].filter((d) => !d.startsWith('assets/')).sort()
-const needStubJs = stubHits.some((d) => d.endsWith('.js'))
-const needStubCss = stubHits.some((d) => d.endsWith('.css'))
 
 // --------------------------------------------------- 3) E 类：mapDeps 结构校验
 const entryRel = [...onDisk].find((r) => /^assets\/index-[A-Za-z0-9_-]+\.js$/.test(r))
@@ -213,46 +215,22 @@ if (!APPLY) {
   process.exit(1)
 }
 
+// D1 阻断门禁：悬空 assets / mapDeps 结构问题必须在源码层修复，不允许"占位了事"。
+// 只允许清掉 A/B/C 三类残留（备份、备份目录、无人引用的旧 hash）。
+if (stubHits.length || struct.problems.length) {
+  console.log('\n✗ 阻断：存在入口引用的缺失 chunk / mapDeps 结构问题，--apply 不再生成占位。')
+  console.log('  修复：补齐对应源码 → cd 澪Agent应用 && npm run build:dist')
+  console.log('-'.repeat(72))
+  process.exit(1)
+}
+
 // --------------------------------------------------- 5) 清理
 let moved = 0
 for (const f of backups) { retire(f); moved += 1 }
 for (const d of backupDirs) { retire(d); moved += 1 }
 for (const o of orphans) { retire(o.rel); moved += 1 }
 
-let stubs = 0
-let rewrites = 0
-if (stubHits.length) {
-  if (needStubJs) {
-    fs.writeFileSync(path.join(DIST, 'assets', STUB_JS),
-      '// 上游被裁掉的页面占位。原 chunk 已随阉割移除；留此占位保证引用不悬空，\n' +
-      '// 万一被触达也只是渲染空白，而不是拿到 index.html 触发 MIME 报错。\n' +
-      'export default { name: "TrimmedStub", render() { return null } }\n', 'utf8')
-    stubs += 1
-  }
-  if (needStubCss) {
-    fs.writeFileSync(path.join(DIST, 'assets', STUB_CSS), '/* 上游被裁掉的页面样式占位（空）*/\n', 'utf8')
-    stubs += 1
-  }
-  const byFile = new Map()
-  for (const d of stubHits) {
-    for (const owner of dangling.get(d)) {
-      if (!byFile.has(owner)) byFile.set(owner, new Set())
-      byFile.get(owner).add(d)
-    }
-  }
-  for (const [owner, targets] of byFile) {
-    const abs = path.join(DIST, owner)
-    let src = fs.readFileSync(abs, 'utf8')
-    const before = src
-    for (const t of targets) {
-      const kind = t.endsWith('.css') ? STUB_CSS : STUB_JS
-      for (const q of ['`', '"', "'"]) src = src.split(`${q}./${t}${q}`).join(`${q}./assets/${kind}${q}`)
-    }
-    if (src !== before) { fs.writeFileSync(abs, src, 'utf8'); rewrites += 1 }
-  }
-}
-
-console.log(`\n完成：移入回收区 ${moved} 项；新增占位 ${stubs} 个；改写 ${rewrites} 个文件`)
+console.log(`\n完成：移入回收区 ${moved} 项`)
 console.log(`回收区：${TRASH}`)
 console.log('-'.repeat(72))
-process.exit(struct.problems.length ? 1 : 0)
+process.exit(0)

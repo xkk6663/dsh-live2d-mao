@@ -65,6 +65,20 @@ const INIT = () => {
     return ws
   }
   window.WebSocket.prototype = NativeWS.prototype
+  // 状态音效事件留档：音效模块赋值时 hook play，验证静音开关真能掐断定时音
+  window.__sndLog = []
+  let _petSoundApi
+  Object.defineProperty(window, '__mioPetSound', {
+    configurable: true,
+    get() { return _petSoundApi },
+    set(v) {
+      _petSoundApi = v
+      if (v && typeof v.play === 'function') {
+        const orig = v.play
+        v.play = function (name) { window.__sndLog.push(String(name)); return orig.apply(this, arguments) }
+      }
+    },
+  })
   window.mioDesktop = {
     getState: () => Promise.resolve({ settings: {} }),
     setAlwaysOnTop() {}, setClickThroughLocked() {}, setInteractive() {},
@@ -226,6 +240,63 @@ async function main() {
   })
   check('再点一次球恢复显示', clickedShow && orbRestored,
     JSON.stringify({ clickedShow, orbRestored }))
+
+  // ── [7] 状态音效开关：关掉后相位跳变不得再触发音效（2026-12-15 用户报"固定时间一直响"）──
+  // 用真 WS 事件驱动：工作态→完成态正常会响 task_end；关态必须零音效。
+  // 钩子放在 INIT 里（见 __sndLog），这里只清日志 + 读结果。
+  const clickSoundItem = async () => {
+    await page.evaluate(() => window.__mioPetDebug && window.__mioPetDebug.activateSlot('badge'))
+    await sleep(250)
+    return page.evaluate(() => {
+      const b = [...document.querySelectorAll('.pie-sub-item')]
+        .find((x) => x.textContent.includes('状态音效'))
+      if (!b) return false
+      b.click()
+      return true
+    })
+  }
+  const drivePhaseJump = async () => {
+    // 预热：新 agent 首帧 prevPhase 为空，先落一个工作态建立可比前值
+    await post('/api/plugin/dsh/ingest', {
+      kind: 'phase', phase: 'thinking', force: true, agent_id: 'dsh:sound-e2e',
+      state: { plugin_owned: true },
+    })
+    await sleep(600)
+    await post('/api/plugin/dsh/ingest', {
+      kind: 'phase', phase: 'executing_tool', force: true, agent_id: 'dsh:sound-e2e',
+      state: { plugin_owned: true },
+    })
+    await sleep(650)
+    await post('/api/plugin/dsh/ingest', {
+      kind: 'phase', phase: 'complete', force: true, agent_id: 'dsh:sound-e2e',
+      state: { plugin_owned: true },
+    })
+    await sleep(850)
+  }
+  // 默认开：先确认开态确实会响（证明夹具真能触发，避免"关态没响"是假阳性）
+  await page.evaluate(() => { window.__sndLog = [] })
+  await drivePhaseJump()
+  const openSounds = await page.evaluate(() => (window.__sndLog || []).slice())
+  check('开态：工作→完成会触发 task_end 音效', openSounds.includes('task_end'),
+    JSON.stringify(openSounds))
+
+  const soundClickedOff = await clickSoundItem()
+  await sleep(250)
+  const soundOff = await page.evaluate(() => localStorage.getItem('mio_pet_sound_enabled') === '0')
+  check('点「状态音效」写入关闭偏好', soundClickedOff && soundOff,
+    JSON.stringify({ soundClickedOff, soundOff }))
+
+  await page.evaluate(() => { window.__sndLog = [] })
+  await drivePhaseJump()
+  const mutedSounds = await page.evaluate(() => (window.__sndLog || []).slice())
+  check('关态：相位跳变零音效（定时音被掐断）', mutedSounds.length === 0,
+    JSON.stringify(mutedSounds))
+
+  const soundClickedOn = await clickSoundItem()
+  await sleep(250)
+  const soundOn = await page.evaluate(() => localStorage.getItem('mio_pet_sound_enabled') === '1')
+  check('再点一次恢复音效', soundClickedOn && soundOn,
+    JSON.stringify({ soundClickedOn, soundOn }))
 
   const rej = await page.evaluate(() => window.__rej || [])
   check('页面无未捕获 Promise 异常', rej.length === 0, JSON.stringify(rej).slice(0, 200))

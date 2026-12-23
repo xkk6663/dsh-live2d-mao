@@ -1795,6 +1795,7 @@ const companionSettingKeys = {
     'pet_chat_model_id', 'pet_chat_reasoning_level',
     'pet_call_asr_engine', 'pet_call_input_language', 'speech_translation_model_id', 'pet_call_silence_ms', 'pet_call_voice_threshold',
     'pet_call_min_speech_ms', 'pet_call_max_turn_seconds',
+    'pet_cover_enabled',
     'voice_enabled', 'voice_startup_enabled', 'voice_idle_timeout_seconds', 'voice_engine', 'local_voice_runtime', 'voice_volume', 'voice_streaming_enabled', 'speak_proactive',
     'default_voice_profile_id', 'voice_profiles',
     'pet_speech_language', 'qq_voice_mode', 'gpt_sovits_url', 'gpt_sovits_text_language',

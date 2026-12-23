@@ -140,10 +140,20 @@ DSH 的回答不走气泡，走一条**独立的横条**：
 ### 环境要求
 
 - Windows 10 / 11 x64
-- **PowerShell 7**（`pwsh`，推荐）—— 系统自带的 5.1 也能跑（脚本已带 UTF-8 BOM，中文不会乱码）
-- Python 3.10+
-- Node.js 18+
+- **Microsoft Visual C++ 2015–2022 Redistributable (x64)** —— Electron 原生解压模块（`extract-zip`）依赖 `vcruntime140.dll`；官方安装包会装，新装系统可能没有。装一次即可（[下载](https://aka.ms/vs/17/release/vc_redist.x64.exe)）
+- **PowerShell 7**（`pwsh`，推荐）—— 系统自带的 Windows PowerShell 5.1 也能跑（脚本带 UTF-8 BOM，中文不会乱码）
+- **Python 3.10+**（必须带 `pip` 和 `venv` 的真实 `python.exe`；不要用 Microsoft Store 的 `python` 别名）
+- **Node.js ≥ 22.12.0**（两个 `package.json` 的 `engines.node` 都要求 `>=22.12.0`，并带 `npm`）
 - **DeepSeek Harness（DSH）** —— 桌宠是给它做「脸」的，没有 DSH 就只能看形象
+
+新机先自检四项（都能打印版本再装依赖）：
+
+```powershell
+python --version          # 期望 Python 3.10+
+python -m pip --version   # 期望 pip x.y
+node --version            # 期望 v22.12.0 或更高
+npm --version
+```
 
 ### 安装
 
@@ -152,9 +162,19 @@ DSH 的回答不走气泡，走一条**独立的横条**：
 git clone <本仓库地址> Mao-dsh-pet
 cd Mao-dsh-pet
 
-# 2. 装依赖（Python venv + Node + Electron + 运行时目录权限，交互式）
+# 2. 装依赖（Python venv + Node/Electron + 运行时目录权限，交互式）
 pwsh -NoProfile -ExecutionPolicy Bypass -File 安装依赖.ps1
+
+# 没有 PowerShell 7 时用系统自带的 5.1（参数完全一致）
+powershell -NoProfile -ExecutionPolicy Bypass -File 安装依赖.ps1
 ```
+
+安装脚本会做四件事（任一步失败都会**非零退出并给出原因/日志位置**，不会假报成功）：
+
+1. 校验 Python（真实解释器 + `pip` + `venv`）与 Node（**语义版本比较** `>=22.12.0`）/npm
+2. 创建后端 `.venv` 并**同步** `requirements.txt`（已有 venv 也会重新同步），随后真实执行一次 `import app.main` 提前拦住缺依赖
+3. 用 `npm ci` 安装 Electron 运行时，并**显式执行** `node_modules/electron/install.js` 下载二进制，最后硬校验 `electron.exe` 存在且体积正常（`electron@43` 没有 postinstall，`npm ci` 退出 0 不代表二进制已下载）
+4. 准备桌宠运行时目录并补齐权限（见下表）
 
 安装脚本的**第 4 步**会做一件跟"能启动"直接相关的事：
 
@@ -179,9 +199,12 @@ Copy-Item 私人AI日记系统\backend\.env.example 私人AI日记系统\backend
 ```
 
 
-### 配置 DSH 接入
+### 配置 DSH 接入（可选，通常不用配）
 
-复制模板、改一下自己的路径即可：
+后端会**自动探测** `%USERPROFILE%\.dsh\sessions`（或 `DSH_HOME` 下的 `sessions/`）：
+目录存在且非空时直接启用 DSH 适配器，**没有 `dsh_config.json` 也能开箱接入**。
+
+只有以下情况才需要复制模板：
 
 ```powershell
 Copy-Item 私人AI日记系统\dsh_config.example.json 私人AI日记系统\dsh_config.json
@@ -193,13 +216,15 @@ Copy-Item 私人AI日记系统\dsh_config.example.json 私人AI日记系统\dsh_
 {
   "enabled": true,
   "sessions_root": "C:\\Users\\<你的用户名>\\.dsh\\sessions",
-  "workspace": "",          // 留空 = 跟随本项目目录
+  "workspace": "",          // 留空 = 不限定工作区，自动跟随正在工作的会话
   "session_id": "",         // 留空 = 自动选活跃会话
   "node_path": ""           // 留空 = 自动探测 node
 }
 ```
 
-> 💡 `dsh_config.json` 含本机路径，**已 gitignore 不入库**。不配这个文件，DSH 会显示「未启用」。
+> 💡 `dsh_config.json` 含本机路径，**已 gitignore 不入库**。
+> 显式写 `"enabled": false` 可强制关闭；`sessions_root` 指向别的目录时才需要配置。
+> 只有本机没有 DSH 会话目录（或显式关闭）时，DSH 面板才会显示「未启用」。
 
 ### 启动
 
@@ -363,9 +388,11 @@ DSH 会话事件 ──┬─→ 日志边车（读会话日志，兜底路径�
 
 | 模型 | 作者 | 许可与注意事项 |
 |---|---|---|
-| **大肥鱼** | B 站 **@Mao绒绒家园**（UID 431301506） | 免费公皮（视频 [BV1yep465EQz](https://www.bilibili.com/video/BV1yep465EQz)），**非官方二创、非商业用途，禁止盗用与出售** |
+| **大肥鱼** | B 站 **@Mao绒绒家园**（UID 431301506） | 免费公皮（视频 [BV1yep465EQz](https://www.bilibili.com/video/BV1yep465EQz)），**非官方二创、非商业用途，禁止盗用与出售**，保留署名。仓库作者于 2026-12-23 确认可随本项目分发，授权记录见 [`models/da-feiyu/LICENSE.md`](澪Agent应用/dist/live2d-pet/models/da-feiyu/LICENSE.md) |
 | **DS 鲸鱼娘** | B 站 **@氵六青**（VTube Studio 模型） | **CC BY-NC-SA 4.0**（署名 · **非商业** · 相同方式共享）。角色版权链：**上善无形**（鲸鱼娘角色原作，原创 OC「溟月」）→ **ZipZipPipe**（DeepSeek 女仆二创）→ **氵六青**（本模型）。经作者授权转载开源，但**基础版权未解除**，商业使用需分别取得三人授权 |
 | Hiyori / Haru / Mao / Mark / Rice / Wanko | Live2D 官方 | 免费示例模型 |
+
+> 模型目录完整性/哈希门禁：`python tools/verify_builtin_assets.py`（确认 8 款内置模型与 da-feiyu 台词/授权/核心资源齐全）。
 
 ### 项目由来与致谢
 

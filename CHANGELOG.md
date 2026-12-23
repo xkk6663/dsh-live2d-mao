@@ -5,6 +5,49 @@
 
 ---
 
+## v1.9.3（2026-12-23）· **新机安装缺陷修复（D1–D6）+ 状态音效/翻唱总开关**
+
+针对《Mao-dsh-pet 新机安装缺陷报告》逐项收口。目标：全新目录 `git clone` → 安装依赖 →
+后端 `/health` 正常 → 管理窗「桌宠」页有内容且 8 款内置模型齐全（含可加载的大肥鱼）。
+本版同时带上 12-15/12-16 留下的两个待发布改动（见末两条）。
+
+- **D1 管理窗白屏 / 前端构建闭环**：`CompanionPage.vue` / `FeiyuChatPage.vue` / `FeiyuRelayPanel.vue`、
+  `useCompanion*.js`、`companionChatApi.js`、`companion.css` / `feiyu-chat.css`、对应单测、
+  `dist/plugins/feiyu/**` 以及重建后的 dist 产物恢复入库（`.gitignore` 仅保留后端 feiyu 模块忽略）；
+  `App.vue` 静态引用的页面可重新 `npm run build:dist`。`clean-dist.mjs --apply` 不再给悬空 chunk
+  自动生成占位，入口引用缺失直接阻断发布。顺带修 `useCompanionChat.attach.test.js` 对
+  `attachToCurrentReply(item, noteText)` 签名的过期正则（否则恢复后 `npm test` 3 项失败）。
+- **D2 + D6 大肥鱼模型与授权**：`models/da-feiyu/**`（22 个文件、33.6MB）与 `quotes/da-feiyu.json`
+  纳入版本控制；`mio-model.json` 的 `authorization` 更新为 `status=confirmed`、
+  `distributionAllowed=true`、`licenseFiles=["LICENSE.md"]`；新增 `models/da-feiyu/LICENSE.md`
+  记录署名（B 站 @Mao绒绒家园）与非商业/禁止盗用出售限制（仓库作者 2026-12-23 确认可随主仓库与安装包分发）。
+  新增门禁 `python tools/verify_builtin_assets.py`：8 款内置模型目录、模型引用文件、15 个表情、
+  da-feiyu 核心资产 SHA-256 全部校验。
+- **D3 后端依赖漏项**：`requirements.txt` 补 `python-multipart==0.0.37`；`安装依赖.ps1` 对已存在的
+  `.venv` 也同步 `requirements.txt`（默认 pip 源失败回退官方 PyPI），并在安装后真实执行
+  `import app.main` 校验，缺依赖不再拖到启动才炸。
+- **D4 Electron 安装假成功**：`安装依赖.ps1` 有 `package-lock.json` 时改用 `npm ci`，随后显式执行
+  `node_modules/electron/install.js` 下载二进制，并硬校验 `electron.exe` 存在且体积正常（≥50MB）；
+  失败时非零退出、打印日志路径，缺 `vcruntime140.dll` 时给出 VC++ 2015–2022 Redistributable (x64) 指引。
+- **D5 文档与校验漂移**：README 环境要求改为 **Node.js ≥22.12.0**、补充 VC++ 运行库与四项自检命令、
+  给出 Windows PowerShell 5.1 可复制安装命令；DSH 接入说明改为「自动探测 `~/.dsh/sessions`，通常无需配置」；
+  安装器按语义版本校验 Node，并验证真实 `python.exe` + `pip` + `venv`。
+- **状态音效快捷开关**（2026-12-15）：桌宠右键 → 状态（徽标二级菜单）新增「关闭状态音效 / 开启状态音效」，
+  本机偏好写 `localStorage.mio_pet_sound_enabled`，关掉后 `petSound()` 在最外层拦截所有来源
+  （相位跳变 / 按压 / 交接），不影响后端全局设置 `pet_sound_enabled`。
+- **桌宠翻唱总开关**（2026-12-16）：设置页「桌宠 → 行为」新增「桌宠翻唱」；后端 `pet_cover_enabled`
+  默认关闭（`DEFAULT_CONFIG` / `CompanionSettingsRequest` / 校验归一化三处同步）。关闭时每日自动翻唱不触发，
+  聊天里的「翻唱《X》」与上传音频也会被跳过/拒绝（未装大肥鱼插件时按关闭处理）。
+- **验证**：模拟全新 clone（仅复制更新后 `.gitignore` 下的受跟踪/未忽略文件）→ `npm ci` →
+  `npm run build:dist` → `npm run guard` 全 0 → `npm test` 119/119；新建 venv 按 requirements 安装后
+  `import app.main` 成功、`/health` 200、内置模型 8 款（da-feiyu 15 表情）；后端自检
+  adapter 215/215、ingest 66/66、market 241/241、launch 15/15；插件 `test:fast` 262/262、
+  `test:e2e` 12/12；真浏览器 E2E `e2e_pet_live_bus` 18/18、`e2e_stream_pet` 18/18、
+  `e2e_pet_interaction` 55/55、插件市场 `tests/market/run-all` 5 套全过；
+  `tools/verify_builtin_assets.py` 通过；`安装依赖.ps1` 在 Windows PowerShell 5.1 实跑 exit 0。
+
+---
+
 ## v1.9.2（2026-12-15）· **修「一直闪终端 / 双徽标 / 上下文按钮点了没反应」**
 
 三个实机问题，同一补丁批次修复：

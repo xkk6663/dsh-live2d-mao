@@ -247,31 +247,22 @@ _probe*.py
 /hist_tmp.json
 
 # ============================================================================
-# --- 大肥鱼插件（2026-11-01 v1.4.0 拆分，用户裁决）---
-# 大肥鱼（cloud_feiyu / FeiyuChatPage / 翻唱 / da-feiyu 模型）随独立仓库
-# mao-plugin-feiyu（github.com/xkk6663/mao-plugin-feiyu）分发，本仓库
-# 只保留桌宠端 + DSH 插件。**本机工作区保留不入库的本地运行副本**，
-# 本地桌宠功能不受影响；新 clone 未装插件时后端全部优雅降级（503 / 跳过注册）。
+# --- 大肥鱼拆分遗留（2026-12-23 缺陷修复 D1/D2/D6）---
+# 旧版把大肥鱼（cloud_feiyu / FeiyuChatPage / 翻唱 / da-feiyu 模型）整体移出
+# 版本控制，但主体的 App.vue / main.js / styles.css 仍**静态引用**这套前端源码，
+# 导致全新 clone 无法源码重建、dist 缺 CompanionPage/FeiyuChatPage chunk（管理窗白屏），
+# 且内置 8 款模型里缺 da-feiyu。
+# 现裁决：
+#   · 主体仍依赖的前端源码 / 样式 / 测试 / dist 产物 / 前端插件清单 / da-feiyu 模型与
+#     台词包 —— 全部纳入版本控制（新 clone 可 build:dist，开箱 8 款模型）。
+#   · da-feiyu 模型授权见 澪Agent应用/dist/live2d-pet/models/da-feiyu/LICENSE.md。
+#   · 仅**后端** cloud_feiyu / cover_service 仍随插件仓库按需安装（后端已优雅降级 503），
+#     安装后落 app/plugins_host/ 隔离区，不入库。
 # ============================================================================
 私人AI日记系统/backend/app/cloud_feiyu/
 私人AI日记系统/backend/app/companion/cover_service.py
 私人AI日记系统/backend/test_feiyu_client.py
 私人AI日记系统/backend/tools/diag/feiyu_vision_e2e.py
-澪Agent应用/src/components/CompanionPage.vue
-澪Agent应用/src/components/FeiyuChatPage.vue
-澪Agent应用/src/components/FeiyuRelayPanel.vue
-澪Agent应用/src/composables/useCompanion.js
-澪Agent应用/src/composables/useCompanionChat.js
-澪Agent应用/src/services/companionChatApi.js
-澪Agent应用/src/styles/companion.css
-澪Agent应用/src/styles/feiyu-chat.css
-澪Agent应用/src/useCompanionChat*.test.js
-澪Agent应用/dist/assets/*Feiyu*
-澪Agent应用/dist/assets/*Companion*
-澪Agent应用/dist/plugins/feiyu/
-澪Agent应用/dist/live2d-pet/models/da-feiyu/
-澪Agent应用/dist/live2d-pet/quotes/da-feiyu.json
-澪Agent应用/tests/market/_market_fixtures/plugin_feiyu.json
 
 # --- 插件宿主隔离区（阶段 B）：挂载协议在位，已装插件内容不入库 ---
 私人AI日记系统/backend/app/plugins_host/*

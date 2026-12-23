@@ -97,6 +97,8 @@ cd ..\..\私人AI日记系统\backend
 .venv\Scripts\python.exe -m app.kernel.plugin_market_selftest
 # 桌宠监护关系（改 companion_service.start_pet / routes/companion /start 后必跑）
 .venv\Scripts\python.exe -m app.companion.companion_launch_selftest
+# 内置模型交付完整性（8 款 + da-feiyu 台词/授权/核心资产哈希；改模型资产或 .gitignore 后必跑）
+cd ..\..; python tools\verify_builtin_assets.py
 
 # 4. 插件契约 + 市场面板（改 plugins/** 或 kernel/** 后必跑）
 cd ..\..\私人AI日记系统\backend\probe_tmp

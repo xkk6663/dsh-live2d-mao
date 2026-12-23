@@ -2,11 +2,13 @@
 #  Mio 桌宠 · 一键安装依赖（发布版用户运行）
 #  用法: 右键“使用 PowerShell 运行”，或:
 #        pwsh -NoProfile -ExecutionPolicy Bypass -File 安装依赖.ps1
-#  作用: 1) 检测 Python / Node 环境
-#        2) 创建后端虚拟环境并安装 Python 依赖
-#        3) 安装 Electron 桌宠运行时 (npm install)
+#        powershell -NoProfile -ExecutionPolicy Bypass -File 安装依赖.ps1   (Windows PowerShell 5.1 同样可用)
+#  作用: 1) 检测 Python 3.10+(真实 python.exe + pip + venv) 与 Node.js >=22.12.0 / npm
+#        2) 创建后端虚拟环境并**同步** Python 依赖（已有 venv 也会同步；并校验 import app.main）
+#        3) 安装 Electron 桌宠运行时（npm ci + 显式执行 electron/install.js + 硬校验 electron.exe）
 #        4) 准备桌宠运行时目录并补齐权限（换机/单独 clone 必需）
 #  说明: 需要联网（首次下载 Electron ~100MB）；耗时数分钟
+#        Electron 解压原生模块依赖 Microsoft Visual C++ 2015–2022 Redistributable (x64)
 # ============================================================
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -17,63 +19,205 @@ Say '========== Mio 桌宠 · 依赖安装 =========='
 
 # ---------- 1) 环境检测 ----------
 Say '[1/5] 检测环境...'
-$py = $null
-foreach ($c in @('python', 'py')) {
-    try { $v = & $c --version 2>$null; if ($v -match 'Python 3\.(1[0-9]|[2-9][0-9])') { $py = $c; break } } catch {}
+
+# --- Python 3.10+：必须是真实解释器，且 pip / venv 可用（D5：不再只看 --version 文本）---
+function Resolve-Python310 {
+    $script:pyReject = ''
+    foreach ($c in @('python', 'python3', 'py')) {
+        $cmd = Get-Command $c -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cmd) { continue }
+        try {
+            $probeArgs = if ($c -eq 'py') { @('-3', '-c', 'import sys; print(sys.executable)') } else { @('-c', 'import sys; print(sys.executable)') }
+            $probe = & $cmd.Source @probeArgs 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $probe) { continue }
+            $exe = ("$($probe | Select-Object -First 1)").Trim()
+            if (-not (Test-Path $exe)) { continue }
+            $verOut = & $exe -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $verOut) { continue }
+            $parts = ("$($verOut | Select-Object -First 1)").Trim().Split('.')
+            $maj = [int]$parts[0]; $min = [int]$parts[1]
+            if ($maj -lt 3 -or ($maj -eq 3 -and $min -lt 10)) {
+                $script:pyReject = "Python $($parts[0]).$($parts[1])（需要 3.10+）"
+                continue
+            }
+            $pipOut = & $exe -m pip --version 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $pipOut) {
+                $script:pyReject = "$exe 缺少 pip（请修复 Python 安装）"
+                continue
+            }
+            & $exe -c "import venv" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                $script:pyReject = "$exe 缺少 venv 模块（请修复 Python 安装）"
+                continue
+            }
+            return $exe
+        } catch { continue }
+    }
+    return $null
 }
+
+$py = Resolve-Python310
 if (-not $py) {
-    Write-Host '未检测到 Python 3.10+，请先安装 Python: https://www.python.org/downloads/' -ForegroundColor Red
+    Write-Host '未检测到可用的 Python 3.10+。' -ForegroundColor Red
+    if ($script:pyReject) { Write-Host "  原因：$($script:pyReject)" -ForegroundColor Yellow }
+    Write-Host '请安装真实 Python 3.10+（不要用 Microsoft Store 的 python 别名）: https://www.python.org/downloads/' -ForegroundColor Yellow
     Write-Host '（安装时务必勾选 Add python.exe to PATH）' -ForegroundColor Yellow
     Read-Host '按回车退出'
     exit 1
 }
-Say "       Python: $((& $py --version 2>$null))"
+Say "       Python: $(& $py --version 2>&1)（$py）"
 
-$npm = $null
-foreach ($c in @('npm', 'node')) {
-    try { $v = & $c --version 2>$null; if ($v) { $npm = $c; break } } catch {}
-}
-if (-not $npm) {
-    Write-Host '未检测到 Node.js 22+（Electron 桌宠需要），请先安装: https://nodejs.org/' -ForegroundColor Red
+# --- Node.js >= 22.12.0（与两个 package.json 的 engines 对齐；D5：解析语义版本比较）---
+$npmCmd = $null
+$nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $nodeCmd) { $nodeCmd = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1 }
+$nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { $null }
+$nodeVerText = if ($nodeExe) { (& $nodeExe --version 2>$null | Select-Object -First 1) } else { $null }
+if (-not $nodeExe -or -not $nodeVerText -or "$nodeVerText" -notmatch '^v?(\d+)\.(\d+)\.(\d+)') {
+    Write-Host '未检测到 Node.js，请先安装 Node.js 22.12 或更高版本: https://nodejs.org/' -ForegroundColor Red
     Read-Host '按回车退出'
     exit 1
 }
-$nodeVer = & node --version 2>$null
-Say "       Node: $nodeVer"
+$nodeMajor = [int]$Matches[1]; $nodeMinor = [int]$Matches[2]
+if ($nodeMajor -lt 22 -or ($nodeMajor -eq 22 -and $nodeMinor -lt 12)) {
+    Write-Host "Node.js 版本过低：$nodeVerText（需要 >=22.12.0；两个 package.json 的 engines 均要求 >=22.12.0）" -ForegroundColor Red
+    Write-Host '请升级 Node.js: https://nodejs.org/' -ForegroundColor Yellow
+    Read-Host '按回车退出'
+    exit 1
+}
+Say "       Node: $nodeVerText（$nodeExe）"
+
+$npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1 }
+if (-not $npmCmd) {
+    Write-Host '未检测到 npm（随 Node.js 一起安装），请重新安装 Node.js: https://nodejs.org/' -ForegroundColor Red
+    Read-Host '按回车退出'
+    exit 1
+}
+$npmExe = $npmCmd.Source
+$npmVerText = & $npmExe --version 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $npmVerText) {
+    Write-Host 'npm 无法运行，请检查 Node.js 安装: https://nodejs.org/' -ForegroundColor Red
+    Read-Host '按回车退出'
+    exit 1
+}
+Say "       npm: $($npmVerText | Select-Object -Last 1)"
 
 # ---------- 2) 后端虚拟环境 ----------
-$venvPy = Join-Path $root '私人AI日记系统\backend\.venv\Scripts\python.exe'
-$reqTxt = Join-Path $root '私人AI日记系统\backend\requirements.txt'
+$backendDir = Join-Path $root '私人AI日记系统\backend'
+$venvPy = Join-Path $backendDir '.venv\Scripts\python.exe'
+$reqTxt = Join-Path $backendDir 'requirements.txt'
 
 if (Test-Path $venvPy) {
-    Say '[2/5] 后端虚拟环境已存在，跳过创建'
+    # D3：已存在的 venv 也要同步 requirements —— 旧脚本只打印"跳过创建"，
+    # 结果漏装 python-multipart 的旧环境永远修不好。只跳过 venv 创建，不跳过依赖同步。
+    Say '[2/5] 后端虚拟环境已存在，跳过创建（仍会同步依赖）'
 } else {
     Say '[2/5] 创建后端虚拟环境...'
-    Push-Location (Join-Path $root '私人AI日记系统\backend')
+    Push-Location $backendDir
     try {
         & $py -m venv .venv
         if ($LASTEXITCODE -ne 0) { throw 'venv 创建失败' }
-        Say '       安装 Python 依赖（pip install -r requirements.txt）...'
-        & .\.venv\Scripts\python.exe -m pip install --upgrade pip --quiet
-        & .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-        if ($LASTEXITCODE -ne 0) { throw 'pip install 失败' }
     } finally { Pop-Location }
-    Say '       后端依赖安装完成'
 }
+
+Push-Location $backendDir
+try {
+    Say '       安装/同步 Python 依赖（pip install -r requirements.txt）...'
+    & $venvPy -m pip install --upgrade pip --quiet --disable-pip-version-check
+    & $venvPy -m pip install -r requirements.txt --disable-pip-version-check
+    if ($LASTEXITCODE -ne 0) {
+        # 某些本机 pip 配置的国内镜像会失效（如 tuna 报 from versions: none），回退官方源再试一次
+        Say '       默认 pip 源失败，改用官方 PyPI 重试（https://pypi.org/simple）...' Yellow
+        & $venvPy -m pip install -r requirements.txt --disable-pip-version-check -i https://pypi.org/simple
+        if ($LASTEXITCODE -ne 0) { throw 'pip install 失败（默认源与官方 PyPI 均失败）' }
+    }
+    # D3：真导入一次 app.main，提前拦住缺依赖（例如 relay.py 需要的 python-multipart）
+    Say '       校验后端可导入（python -c "import app.main"）...'
+    $importOut = & $venvPy -c "import app.main; print('routes=' + str(len(app.main.app.routes)))" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ($importOut | Out-String) -ForegroundColor DarkGray
+        throw '后端导入失败：依赖不完整（详见上方 Python 报错）'
+    }
+    Say ("       {0}" -f ("$($importOut | Select-Object -Last 1)").Trim()) DarkGray
+} catch {
+    Write-Host ("       ❌ " + $_.Exception.Message) -ForegroundColor Red
+    Write-Host '       修复后可重新运行本脚本（幂等）。' -ForegroundColor Yellow
+    Read-Host '按回车退出'
+    exit 1
+} finally { Pop-Location }
+Say '       后端依赖安装完成'
 
 # ---------- 3) Electron 运行时 ----------
 $l2dDir = Join-Path $root '澪Agent应用\live2d-desktop'
 $electronExe = Join-Path $l2dDir 'node_modules\electron\dist\electron.exe'
-if (Test-Path $electronExe) {
-    Say '[3/5] Electron 桌宠运行时已存在，跳过'
+$electronLog = Join-Path $l2dDir 'electron-install.log'
+
+function Get-ElectronInfo {
+    if (-not (Test-Path $electronExe)) { return $null }
+    $item = Get-Item $electronExe -ErrorAction SilentlyContinue
+    if ($null -eq $item -or $item.Length -lt 50MB) { return $null }   # 0 字节/残片不算装好
+    return $item
+}
+
+$electronInfo = Get-ElectronInfo
+if ($electronInfo) {
+    Say ("[3/5] Electron 桌宠运行时已存在，跳过（{0}，{1:N1} MB）" -f $electronInfo.VersionInfo.FileVersion, ($electronInfo.Length / 1MB))
 } else {
-    Say '[3/5] 安装 Electron 桌宠运行时（npm install，首次约 100MB）...'
+    Say '[3/5] 安装 Electron 桌宠运行时（npm ci + 显式下载二进制，首次约 100MB，耗时数分钟）...'
     Push-Location $l2dDir
     try {
-        & npm install --no-audit --no-fund
-        if ($LASTEXITCODE -ne 0) { throw 'npm install 失败' }
+        if (Test-Path $electronLog) { Remove-Item $electronLog -Force -ErrorAction SilentlyContinue }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $hasLock = Test-Path (Join-Path $l2dDir 'package-lock.json')
+            if ($hasLock) {
+                Say '       npm ci --no-audit --no-fund（按 package-lock.json 可复现安装）...'
+                & $npmExe ci --no-audit --no-fund *> $electronLog
+            } else {
+                Say '       npm install --no-audit --no-fund ...'
+                & $npmExe install --no-audit --no-fund *> $electronLog
+            }
+            $npmCode = $LASTEXITCODE
+
+            # ★ D4：electron@43 的包没有 postinstall，npm 退出 0 并不代表已经下载 electron.exe。
+            #   必须显式执行 node_modules/electron/install.js，并硬校验产物。
+            $electronInfo = Get-ElectronInfo
+            $installCode = 0
+            if ($npmCode -eq 0 -and -not $electronInfo) {
+                $electronInstall = Join-Path $l2dDir 'node_modules\electron\install.js'
+                if (-not (Test-Path $electronInstall)) {
+                    $npmCode = 1
+                    "找不到 $electronInstall（npm 未装出 electron 包）" | Out-File -FilePath $electronLog -Append -Encoding utf8
+                } else {
+                    Say '       显式下载 Electron 二进制（node node_modules\electron\install.js）...'
+                    & $nodeExe $electronInstall *>> $electronLog
+                    $installCode = $LASTEXITCODE
+                }
+            }
+        } finally { $ErrorActionPreference = $prevEap }
+
+        if ($npmCode -ne 0 -or $installCode -ne 0) {
+            Write-Host "       ❌ Electron 安装失败（npm exit=$npmCode，install.js exit=$installCode）。" -ForegroundColor Red
+            Write-Host "       日志：$electronLog" -ForegroundColor Yellow
+            $vcDll = Join-Path $env:SystemRoot 'System32\vcruntime140.dll'
+            if (-not (Test-Path $vcDll)) {
+                Write-Host '       检测到本机缺少 VC++ 运行库（System32\vcruntime140.dll 不存在），' -ForegroundColor Yellow
+                Write-Host '       Electron 原生解压模块依赖它。请安装 Microsoft Visual C++ 2015–2022 Redistributable (x64)：' -ForegroundColor Yellow
+                Write-Host '       https://aka.ms/vs/17/release/vc_redist.x64.exe  （装完重新运行本脚本）' -ForegroundColor Yellow
+            }
+            Get-Content $electronLog -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "         $_" -ForegroundColor DarkGray }
+            throw "Electron 安装失败（日志：$electronLog）"
+        }
+        $electronInfo = Get-ElectronInfo
+        if (-not $electronInfo) { throw "Electron 安装校验失败：未生成 $electronExe" }
+        Say ("       Electron 安装完成：{0}（{1:N1} MB）" -f $electronInfo.VersionInfo.FileVersion, ($electronInfo.Length / 1MB)) Green
+    } catch {
+        Write-Host ("       ❌ " + $_.Exception.Message) -ForegroundColor Red
+        Read-Host '按回车退出'
+        exit 1
     } finally { Pop-Location }
-    Say '       Electron 安装完成'
 }
 
 # ---------- 4) 桌宠运行时目录 + 权限（方案 B） ----------
