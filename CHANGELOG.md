@@ -5,6 +5,34 @@
 
 ---
 
+## v1.10.0（2026-12-30）· **DSH 内核 0.4.0-rc.2 适配：流式帧改 start/chunk/end + engines 放宽到 <0.5.0**
+
+DSH Desktop 更新到 **0.4.0-rc.2**。逐条核对 app.asar 源码与全部 upgrade-guide 后，本次只动两处
+真正受影响的点（详见 `docs/内核0.4适配-事件与API变更.md`）：
+
+- **`agent/assistant-stream` 帧形态（0.4 破坏性变更）**：活体帧从紧凑记录
+  `{type:'text-chunks', time0, index, dt, texts}` 改为 `{type:'start'|'chunk'|'end', attemptId,
+  revision, …}`，`chunk` 帧里是原始 `StreamChunk`（正文增量 = `chunk.type==='text-delta'`，
+  `reasoning-delta` / `tool-call-delta` 照旧过滤，`block-end(text)` 仍作权威全文校正）。
+  `lib/stream.js` 两种形态都收（旧宿主 / 夹具 / 单测不受影响）；`lib/index.js` 的 7.1 订阅
+  改从 `payload.agent.session` 取会话 id（0.4 payload 没有 `session` 字段，原来恒为空串）。
+- **`engines.dsh` 兼容性校验（0.4 新机制）**：0.4 启动时按 `engines.dsh` 做 semver 校验，
+  不匹配的 bundle 会被跳过（`skipping profile bundle … incompatible with dsh 0.4.0-rc.2`）。
+  `package.json` 的 `engines.dsh` 从 `>=0.3.0-rc.2 <0.4.0` 放宽为 `>=0.3.0-rc.2 <0.5.0`。
+- **复核未变（源码级）**：`session/event(session,event)`、`assistant/message` / `tool/result` 的
+  `data.message` 形状、`turn/end{reason:{kind,error}}`、`webserver/index-inject` 行结构、
+  `WebRoute{kind:'exact'}`、`connection.admit`、`getProjections` / `tokenMeter.contextPressure`、
+  `commands.register`、浏览器半侧 `__ModuleLoader__.load` 与 `ctx.slots.inject('settings.section')`
+  —— 均与 0.3 一致，无需改动。
+- **测试**：`test/stream.test.js` 新增 0.4 帧用例 6 条；新增 `test/kernel04-compat.test.js` 5 条
+  （入口级 0.4 payload → strip append + sessionId、边界/推理/工具帧零外发、新旧帧混收、engines 范围）。
+  `npm run test:fast` = **273/273**。
+- **活体验证**：临时 profile `petverify`（web 模板 + link 本插件 + 0.4 探针插件）跑真 0.4.0-rc.2 宿主：
+  phase 序列 `planning → thinking → streaming → executing_tool → streaming → error`，
+  `/dsh-live2d-mao/status` 200（`fence.mode=host-auth`，`last_tool=shell`、`last_error=provider 429`、
+  `last_message_text="你好，我是大肥鱼"`），`capabilities.7.1_stream.sessions=[{chars:6, frames:3}]`
+  （2 个 `text-delta` + 1 个 `block-end`，`start`/`end`/`reasoning-delta` 被过滤）。验完已删临时 profile。
+
 ## v1.9.3（2026-12-23）· **新机安装缺陷修复（D1–D6）+ 状态音效/翻唱总开关**
 
 针对《Mao-dsh-pet 新机安装缺陷报告》逐项收口。目标：全新目录 `git clone` → 安装依赖 →

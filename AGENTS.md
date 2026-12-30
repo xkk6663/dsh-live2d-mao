@@ -50,7 +50,7 @@ DSH 专用 Live2D 桌宠：桌宠本体只认统一状态总线上的 12 态 pha
 | 设置页 / 泡泡页 | `settings-panel-inject.js` / `bubble-panel-inject.js` 头部注释 |
 | **要发版 / 上架市场** | ★ **`docs/SKILL-发布与版本迭代.md`**（门禁 → 版本号同步 → npm publish → 实机验证 → 市场 PR 全流程 + 故障速查） |
 | **桌宠随 DSH 自启/自退**（启动托管、`watch_pid`、`/mao` 命令、设置卡片降级） | ★ **`docs/DSH唤起桌宠-启动托管方案.md`**（时序 + 分层职责 + 实机验收 6 步 + 7 条边界；`lib/launch.js` 文件头有全部踩坑前提） |
-| **DSH 内核升级 / 事件不生效** | ★ **`docs/内核0.3适配-事件与API变更.md`**（0.3 把 `assistant/message`/`tool/result` 正文挪进 `data.message`；路由 `kind`、`connection.admit`、投影 `getProjections` 四处变更 + 活体验证方法） |
+| **DSH 内核升级 / 事件不生效** | ★ **`docs/内核0.4适配-事件与API变更.md`**（0.4：`agent/assistant-stream` 帧改 `start/chunk(text-delta\|block-end)/end`、`engines.dsh` 不覆盖会被宿主跳过；复核未变清单 + 活体方法）；旧版见 **`docs/内核0.3适配-事件与API变更.md`**（`data.message`、路由 `kind`、`connection.admit`、`getProjections`） |
 | 项目独立性 / Electron 权限 | `docs/项目独立性-技术分析.md`（AppContainer 沙箱、ACL 继承、方案 B） |
 | **大肥鱼对话页** `FeiyuChatPage.vue` / `useCompanionChat.js` | ★ **`docs/大肥鱼功能总览.md`**（消息模型、排序铁律、去重规则）+ `docs/大肥鱼多模态桥接-协议与修复.md`（协议与踩过的坑） |
 | **大肥鱼后端** `app/cloud_feiyu/**`、`routes/companion.py` | `docs/大肥鱼聊天-后端契约审计.md`（**契约陷阱**：chat-settings 不存在 / cancel 无效 / 一轮问答共用 request_id） |

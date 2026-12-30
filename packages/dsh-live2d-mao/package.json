@@ -1,6 +1,6 @@
 {
   "name": "dsh-live2d-mao",
-  "version": "1.9.2",
+  "version": "1.10.0",
   "description": "DSH-Live2D-Mao —— DSH 专用 Live2D 桌宠连接器：把 DSH 会话事件推导为 12 态 phase 并推给桌宠总线；DSH 启动时自动唤起桌宠（后端没起就先拉后端），桌宠生死随 DSH",
   "keywords": [
     "dsh",
@@ -45,7 +45,7 @@
     }
   },
   "engines": {
-    "dsh": ">=0.3.0-rc.2 <0.4.0"
+    "dsh": ">=0.3.0-rc.2 <0.5.0"
   },
   "scripts": {
     "test": "node --test \"test/*.test.js\"",

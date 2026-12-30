@@ -239,13 +239,17 @@ export default {
 
       // ── 7.1 逐 token：`agent/assistant-stream` ──
       // 帧结构见 lib/stream.js 头部注释（含"不需要 session/follow"的修正说明）。
+      // ⚠ DSH 0.4 帧形态变成 `{frame:{type:'start'|'chunk'|'end', ...}}`（chunk 里是
+      //   原始 StreamChunk），且 payload 是 `{agent, frame}` —— **没有 `payload.session`**，
+      //   会话要从 `agent.session.id` 取；两种取法都兜住（0.3 旧形态也兼容）。
       const assembler = createStreamAssembler()
       safeCall(() => {
         disposers.push(ctx.on('agent/assistant-stream', (payload) => {
           safeCall(() => {
             const frame = payload && payload.frame ? payload.frame : payload
-            const parsed = parseStreamFrame(frame, { session: sessionIdOf(payload && payload.session) })
-            // parseStreamFrame 已把 reasoning-chunks / tool-call-chunks 挡掉；
+            const sessionRef = payload && (payload.session || (payload.agent && payload.agent.session))
+            const parsed = parseStreamFrame(frame, { session: sessionIdOf(sessionRef) })
+            // parseStreamFrame 已把 reasoning / tool-call 两类 chunk 挡掉；
             // 返回 null 即"本帧不外发"，直接丢。
             if (!parsed) return
             assembler.push(parsed)
@@ -532,7 +536,8 @@ export default {
             '7.1_stream': {
               available: true,
               event: 'agent/assistant-stream',
-              note: '进程内实时 dispatch，不需要 session/follow（见 lib/stream.js 注释）',
+              note: '进程内实时 dispatch，不需要 session/follow（见 lib/stream.js 注释）；'
+                + '0.4 帧形态 start/chunk(text-delta|block-end)/end，旧 text-chunks 兼容',
               sessions: assembler.snapshot(),
             },
             '7.4_bubble_stack': {

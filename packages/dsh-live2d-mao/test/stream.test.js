@@ -206,3 +206,68 @@ test('7.1 · snapshot 只读诊断', () => {
   assert.equal(snap[0].session_id, 's1')
   assert.equal(snap[0].chars, 3)
 })
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DSH 0.4 帧形态：`{type:'start'|'chunk'|'end'}`，chunk 里是原始 StreamChunk
+// （`dsh-agent/src/runtime-types.ts` AssistantStreamFrame + `dsh-llm` StreamChunk）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 0.4 的一个 chunk 帧（外层带 attemptId/revision/index/time，内层是 StreamChunk）。 */
+function frame04(chunk, extra = {}) {
+  return { type: 'chunk', attemptId: 's1:1', revision: 2, index: 0, time: 3000, chunk, ...extra }
+}
+
+test('0.4 · start / end 帧不外发', () => {
+  assert.equal(parseStreamFrame({ type: 'start', attemptId: 's1:1', revision: 1, turn: 1, step: 1 }, {}), null)
+  assert.equal(parseStreamFrame({
+    type: 'end', attemptId: 's1:1', revision: 9, index: 3, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 5 },
+  }, {}), null)
+})
+
+test('0.4 · chunk(text-delta) 被解析为可外发正文', () => {
+  const p = parseStreamFrame(frame04({ type: 'text-delta', index: 0, text: '你' }), { session: 's1' })
+  assert.ok(p)
+  assert.equal(p.frame, 'text-delta')
+  assert.equal(p.final_text, '你')
+  assert.deepEqual(p.texts, ['你'])
+  assert.equal(p.session, 's1')
+  assert.equal(p.time0, 3000)
+  assert.equal(p.total_ms, 0)
+})
+
+test('0.4 · ★ reasoning-delta / tool-call-delta 必须被丢弃（推理草稿不得进气泡）', () => {
+  assert.equal(parseStreamFrame(frame04({ type: 'reasoning-delta', index: 0, text: '让我想想' }), {}), null)
+  assert.equal(parseStreamFrame(frame04({
+    type: 'tool-call-delta', index: 1, id: 'c1', name: 'pwsh', argumentsDelta: '{"cmd"',
+  }), {}), null)
+})
+
+test('0.4 · block-start / usage / finish 不外发；空 text-delta 不外发', () => {
+  for (const chunk of [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'usage', usage: { inputTokens: 1 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+    { type: 'text-delta', index: 0, text: '' },
+  ]) {
+    assert.equal(parseStreamFrame(frame04(chunk), {}), null, `${chunk.type} 不该外发`)
+  }
+})
+
+test('0.4 · chunk(block-end text) 仍提供权威全文', () => {
+  const p = parseStreamFrame(frame04({
+    type: 'block-end', index: 0, block: { type: 'text', text: '完整正文' },
+  }), { session: 's1' })
+  assert.equal(p.frame, 'block-end')
+  assert.equal(p.final_text, '完整正文')
+})
+
+test('0.4 · 装配器：text-delta 逐块累积，block-end 权威全文覆盖校正', () => {
+  const a = createStreamAssembler()
+  a.push(parseStreamFrame(frame04({ type: 'text-delta', index: 0, text: '你' }), { session: 's1' }))
+  a.push(parseStreamFrame(frame04({ type: 'text-delta', index: 0, text: '好' }), { session: 's1' }))
+  assert.equal(a.finalText('s1'), '你好')
+  a.push(parseStreamFrame(frame04({
+    type: 'block-end', index: 0, block: { type: 'text', text: '你好世界' },
+  }), { session: 's1' }))
+  assert.equal(a.finalText('s1'), '你好世界')
+})

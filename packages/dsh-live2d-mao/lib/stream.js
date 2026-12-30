@@ -20,15 +20,38 @@
  * ⇒ **这是插件形态相对现有链路的实质性收益，应记入结论。**
  *
  * ────────────────────────────────────────────────────────────────────────────
- * 帧结构（源码确证：`dsh-llm/lib/types/assistant-stream.js:31-128`）
+ * 帧结构（源码确证）
  * ────────────────────────────────────────────────────────────────────────────
- * 帧是**紧凑记录（compact record）**，不是原始 delta：
+ * ⚠ **DSH 0.4 起 `agent/assistant-stream` 的 frame 换了形态**（0.4.0-rc.2 实测：
+ *   `dsh-agent/src/runtime-types.ts` 的 `AssistantStreamFrame` +
+ *   `dsh-agent-loop/src/assistant-stream.ts` 的 `AssistantStreamAttempt`）：
+ *
+ *   | frame.type | 字段                                                | 处理 |
+ *   |------------|-----------------------------------------------------|------|
+ *   | `start`    | `{attemptId, revision, turn, step}`                 | 丢弃 |
+ *   | `chunk`    | `{attemptId, revision, index, time, chunk}`         | 见下 |
+ *   | `end`      | `{attemptId, revision, index, outcome}`             | 丢弃 |
+ *
+ * `chunk.chunk` 是原始 `StreamChunk`（`dsh-llm/src/types.ts:506`）：
+ *   | chunk.type          | 字段                                   | 处理 |
+ *   |---------------------|----------------------------------------|------|
+ *   | `text-delta`        | `{index, text}`                        | ★ 正文增量，外发 |
+ *   | `reasoning-delta`   | `{index, text}`                        | ★ 丢弃（推理草稿） |
+ *   | `tool-call-delta`   | `{index, id, name?, argumentsDelta}`   | 丢弃（不属正文） |
+ *   | `block-end`         | `{index, block}`                       | block.type==='text' 时取权威全文校正 |
+ *   | `block-start` / `usage` / `finish` | —                        | 丢弃 |
+ *
+ * 旧形态（0.2 / 0.3，持久 `assistant/message.data.stream` 的紧凑记录
+ * `AssistantStreamRecord`，见 `dsh-llm/src/assistant-stream.ts`）**继续收**：
  *   | record.type        | 字段                                          | 处理 |
  *   |--------------------|-----------------------------------------------|------|
  *   | `text-chunks`      | `{type,time0,index,dt:[],texts:[]}`           | ★ 正文，外发 |
  *   | `reasoning-chunks` | `{type,time0,index,dt:[],texts:[]}`           | ★ **丢弃** |
  *   | `tool-call-chunks` | `{type,time0,index,dt:[],id,name?,args:[]}`   | 不属正文，丢弃 |
- *   | `chunk`            | `{type,time,chunk:{...}}`                     | 见下 |
+ *   | `chunk`            | `{type,time,chunk:{...}}`                     | 见上（同 0.4） |
+ *
+ * 为什么两种都收：活体 0.4 宿主只发 `start/chunk/end`；而日志夹具/旧宿主/单测
+ * 仍用紧凑记录形态。多收一种零成本，少收一种就会静默不出字。
  *
  * `chunk.chunk.type === 'block-end'` 且 `block.type === 'text'` 时带**权威全文**，
  * 用于零丢字校正（`:102-107` 只作为 `chunk` 记录落库，不参与 run 合并）。
@@ -92,15 +115,37 @@ export function parseStreamFrame(frame, ctxInfo = {}) {
 }
 
 /**
- * 原始 `chunk` 记录 → 载荷。
+ * 原始 `chunk` 记录 → 载荷（0.4 的 `start/chunk/end` 帧与旧形态共用此入口）。
  *
- * 只认 `block-end` + `block.type === 'text'`：它是该文本块的**权威全文**，
- * 推送层可用它做"零丢字"收尾校正（对照 `dsh_adapter.py` 的 `final_text` 语义）。
- * `block-start` / `usage` / `finish` / `tool-call` 一律不外发。
+ * 只认两种 `chunk.chunk.type`：
+ *   - `text-delta`：0.4 的逐 token 正文增量（`{index, text}`）→ 外发；
+ *   - `block-end` + `block.type === 'text'`：该文本块的**权威全文**，
+ *     推送层可用它做"零丢字"收尾校正（对照 `dsh_adapter.py` 的 `final_text` 语义）。
+ * `reasoning-delta` / `tool-call-delta` / `block-start` / `usage` / `finish` 一律不外发。
  */
 function parseRawChunk(frame, ctxInfo) {
   const inner = frame.chunk
   if (!inner || typeof inner !== 'object') return null
+
+  // ── DSH 0.4：`chunk` 帧里直接是原始 StreamChunk ──
+  if (String(inner.type || '') === 'text-delta') {
+    const text = typeof inner.text === 'string' ? inner.text : ''
+    if (!text) return null
+    return {
+      session: str(ctxInfo.session),
+      turn: ctxInfo.turn ?? null,
+      step: ctxInfo.step ?? null,
+      seq: ctxInfo.seq ?? null,
+      index: Number.isSafeInteger(frame.index) ? frame.index : 0,
+      frame: 'text-delta',
+      time0: Number.isSafeInteger(frame.time) ? frame.time : null,
+      dt: [],
+      texts: [text],
+      final_text: text,
+      total_ms: 0,
+    }
+  }
+
   if (String(inner.type || '') !== 'block-end') return null
   const block = inner.block
   if (!block || typeof block !== 'object') return null
